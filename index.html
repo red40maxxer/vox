@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#000000">
+<title>VOX</title>
+<link rel="icon" href="data:,">
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: #000; color: #fff; }
+  body, button, select, textarea { font: 18px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, "Roboto Mono", "Liberation Mono", monospace; }
+  main { max-width: 40rem; margin: 0 auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+  header { display: flex; justify-content: space-between; gap: 8px; border-bottom: 2px solid #fff; padding-bottom: 6px; }
+  h2 { font-size: inherit; font-weight: normal; margin: 12px 0 0; border-bottom: 1px solid #fff; }
+  header, h2, button, select { text-transform: uppercase; letter-spacing: .08em; }
+  textarea, button, select { background: #000; color: #fff; border: 2px solid #fff; border-radius: 0; }
+  textarea { width: 100%; font-size: 24px; padding: 10px; resize: vertical; }
+  button, select { min-height: 56px; padding: 0 14px; }
+  :focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+  button:active { background: #fff; color: #000; }
+  .row { display: flex; gap: 8px; }
+  #speak { flex: 1; background: #fff; color: #000; font-size: 24px; font-weight: bold; }
+  #speak:active { background: #000; color: #fff; }
+  #history { list-style: none; margin: 0; padding: 0; }
+  #history button { width: 100%; min-height: 48px; text-align: left; text-transform: none; letter-spacing: 0; border-width: 0 0 1px; }
+  #history button::before { content: "> "; }
+  #status { margin: 0; white-space: pre-wrap; }
+  .small { font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <header><span>VOX // TYPE TO SPEAK</span><span id="mode">SYSTEM VOICE</span></header>
+  <textarea id="text" rows="4" aria-label="Text to speak" placeholder="TYPE HERE. ENTER = SPEAK."
+    autocorrect="on" autocapitalize="sentences" spellcheck="true" enterkeyhint="send" autofocus></textarea>
+  <div class="row">
+    <button id="speak">Speak</button>
+    <button id="stop">Stop</button>
+    <button id="clear">Clear</button>
+  </div>
+
+  <h2>History</h2>
+  <ul id="history"></ul>
+  <button id="forget" class="small">Clear history</button>
+
+  <h2>Voice</h2>
+  <select id="voice" aria-label="Voice">
+    <optgroup label="US English">
+      <option value="en_US-joe-medium">US / Joe / male</option>
+      <option value="en_US-hfc_female-medium">US / HFC / female</option>
+    </optgroup>
+    <optgroup label="British English">
+      <option value="en_GB-jenny_dioco-medium">UK / Jenny (Dioco) / female</option>
+      <option value="en_GB-northern_english_male-medium">UK / Northern / male</option>
+      <option value="en_GB-alba-medium">Scottish / Alba / female</option>
+    </optgroup>
+  </select>
+  <button id="load">Load voice</button>
+  <p id="status" class="small" role="status"></p>
+  <p class="small">Engine: Moonshine Voice (MIT). Piper voices: Joe (CC0), HFC (CC BY-NC-SA 4.0), Jenny (Dioco), Northern English Male (CC BY-SA 4.0), Alba (CC BY 4.0). Nothing you type leaves this device.</p>
+</main>
+<script type="module">
+const LIB = './vendor/moonshine-0.1.6/index.js';
+const G2P = 'https://download.moonshine.ai/tts/en_us/';
+const $ = (id) => document.getElementById(id);
+const text = $('text'), voice = $('voice');
+let tts = null, ctx = null, history = JSON.parse(localStorage.history || '[]');
+
+if (navigator.audioSession) navigator.audioSession.type = 'playback'; // iOS: still speak when the silent switch is on
+const show = (msg) => { $('status').textContent = msg; };
+const gunzip = async (b) => b[0] === 0x1f && b[1] === 0x8b
+  ? new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer())
+  : b; // already decoded if the host sent Content-Encoding
+
+function renderHistory() {
+  $('history').replaceChildren(...history.map((t) => {
+    const li = document.createElement('li'), b = document.createElement('button');
+    b.textContent = t;
+    b.onclick = () => speak(t);
+    li.append(b);
+    return li;
+  }));
+}
+
+function stop() {
+  tts?.stop();
+  window.speechSynthesis?.cancel();
+}
+
+function speak(t) {
+  t = t.trim();
+  if (!t) return;
+  history = [t, ...history.filter((h) => h !== t)].slice(0, 10);
+  localStorage.history = JSON.stringify(history);
+  renderHistory();
+  stop();
+  if (tts) {
+    ctx ??= new AudioContext(); // must be created and resumed inside the tap for iOS
+    ctx.resume();
+    tts.audioContext(ctx).say(t).catch((e) => { show('NEURAL VOICE ERROR: ' + e.message); systemSay(t); });
+  } else systemSay(t);
+}
+
+function systemSay(t) {
+  if (!window.speechSynthesis) return show('NO VOICE AVAILABLE YET. PRESS LOAD VOICE.');
+  const u = new SpeechSynthesisUtterance(t);
+  u.lang = voice.value.startsWith('en_GB') ? 'en-GB' : 'en-US';
+  speechSynthesis.speak(u);
+}
+
+async function loadVoice(id) {
+  localStorage.voice = id;
+  tts?.close();
+  tts = null;
+  $('mode').textContent = 'SYSTEM VOICE';
+  try {
+    if (!crossOriginIsolated) throw new Error('page is not cross-origin isolated (COOP/COEP headers missing)');
+    navigator.storage?.persist?.(); // ask the browser not to evict the cached voice
+    show('LOADING ENGINE...');
+    const { TextToSpeech, AssetDownloader } = await import(LIB);
+    const dl = new AssetDownloader({ onProgress: (bytes) => show(`DOWNLOADING ${(bytes / 1e6).toFixed(1)} / ~37 MB (ONCE, THEN CACHED ON THIS DEVICE)`) });
+    const files = await dl.downloadNamedFiles({
+      'en_us/dict_filtered_heteronyms.tsv': G2P + 'dict_filtered_heteronyms.tsv',
+      'en_us/g2p-config.json': G2P + 'g2p-config.json',
+      'en_us/oov/model.ort': G2P + 'oov/model.ort',
+      'en_us/oov/onnx-config.json': G2P + 'oov/onnx-config.json',
+      'piper/onnx': `voices/${id}.ort.gz`,
+      'piper/onnx.json': `voices/${id}.onnx.json`,
+    });
+    files.set('piper/onnx', await gunzip(files.get('piper/onnx')));
+    show('STARTING VOICE...');
+    const t = new TextToSpeech().language(id.startsWith('en_GB') ? 'en_gb' : 'en_us').voice('piper_' + id).assets(files);
+    await t.load();
+    if (localStorage.voice !== id) return t.close(); // another voice was picked meanwhile
+    tts = t;
+    $('mode').textContent = voice.querySelector(`[value="${id}"]`).textContent.split(' / ')[1] + ' READY';
+    show('NEURAL VOICE READY. RUNS ON THIS DEVICE.');
+  } catch (e) {
+    if (localStorage.voice === id) show('NEURAL VOICE FAILED: ' + e.message + '\nUSING THE PHONE\'S BUILT-IN VOICE.');
+  }
+}
+
+$('speak').onclick = () => { speak(text.value); text.value = ''; text.focus(); };
+$('stop').onclick = stop;
+$('clear').onclick = () => { text.value = ''; text.focus(); };
+$('forget').onclick = () => { history = []; localStorage.removeItem('history'); renderHistory(); };
+$('load').onclick = () => loadVoice(voice.value);
+text.onkeydown = (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('speak').click(); }
+};
+
+renderHistory();
+voice.value = localStorage.voice || '';
+if (voice.value) loadVoice(voice.value);
+else {
+  voice.selectedIndex = 0;
+  show('PICK A VOICE, THEN LOAD VOICE. FIRST TIME ~43 MB (ENGINE + VOICE), THEN CACHED ON THIS DEVICE.\nUNTIL THEN THE PHONE\'S BUILT-IN VOICE IS USED.');
+}
+</script>
+</body>
+</html>

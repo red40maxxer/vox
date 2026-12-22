@@ -1,0 +1,100 @@
+// End-to-end test in headless Chrome (phone viewport).
+// Usage: npm i --no-save puppeteer-core && node test/e2e.mjs
+// Set CHROME to your Chrome/Edge executable if it is not found.
+import puppeteer from 'puppeteer-core';
+import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { serve } from './serve.mjs';
+
+const chrome = process.env.CHROME || [
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/usr/bin/google-chrome',
+].find(existsSync);
+const server = serve(8799);
+const profile = mkdtempSync(join(tmpdir(), 'vox-e2e-'));
+const browser = await puppeteer.launch({ executablePath: chrome, headless: 'new', userDataDir: profile });
+const page = await browser.newPage();
+await page.emulate({ viewport: { width: 390, height: 844, isMobile: true, hasTouch: true }, userAgent: 'Mozilla/5.0 (Linux; Android 14) Mobile' });
+const errors = [], requests = [];
+page.on('pageerror', (e) => errors.push(e.message));
+page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
+page.on('request', (r) => requests.push(r.url()));
+await page.evaluateOnNewDocument(() => {
+  // Record what would be heard: neural audio buffers and system-voice utterances.
+  window.played = []; window.sys = [];
+  const start = AudioBufferSourceNode.prototype.start;
+  AudioBufferSourceNode.prototype.start = function (...a) { window.played.push(this.context.state); return start.apply(this, a); };
+  speechSynthesis.speak = (u) => window.sys.push(u.text);
+});
+
+let failed = 0;
+const check = (cond, msg) => { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (!cond) failed++; };
+const $ = (sel) => page.$eval(sel, (e) => e.value ?? e.textContent);
+const ready = () => page.waitForFunction(() => /READY/.test(document.getElementById('mode').textContent) || /FAILED/.test(document.getElementById('status').textContent), { timeout: 300000 });
+async function speakAndHear(text) {
+  const n = await page.evaluate(() => window.played.length);
+  await page.type('#text', text);
+  const t = Date.now();
+  await page.click('#speak');
+  await page.waitForFunction((k) => window.played.length > k, { timeout: 30000 }, n);
+  return { ms: Date.now() - t, state: await page.evaluate(() => window.played.at(-1)) };
+}
+
+try {
+  await page.goto('http://localhost:8799/');
+  check(await page.evaluate(() => crossOriginIsolated), 'page is cross-origin isolated');
+  await page.type('#text', 'Hello');
+  await page.keyboard.press('Enter');
+  check((await page.evaluate(() => window.sys))[0] === 'Hello', 'Enter speaks with system voice before a neural voice is loaded');
+  check((await $('#text')) === '', 'text clears after speaking');
+
+  let t = Date.now();
+  await page.click('#load');
+  await ready();
+  check(/READY/.test(await $('#mode')), `neural voice ready (first load ${Date.now() - t} ms)`);
+  const r = await speakAndHear('I need some water, please.');
+  check(r.state === 'running', `neural speech plays (${r.ms} ms to first audio)`);
+
+  check((await page.$$('#history button')).length === 2, 'history keeps both phrases');
+  const n = await page.evaluate(() => window.played.length);
+  await page.click('#history button');
+  await page.waitForFunction((k) => window.played.length > k, { timeout: 10000 }, n);
+  check(true, 'tapping history speaks again');
+
+  await page.type('#text', 'One long sentence goes here for a while. Another sentence follows it. And a third one.');
+  await page.click('#speak');
+  await new Promise((res) => setTimeout(res, 1000));
+  await page.click('#stop');
+  const m = await page.evaluate(() => window.played.length);
+  await new Promise((res) => setTimeout(res, 3000));
+  check(await page.evaluate((k) => window.played.length === k, m), 'stop cancels the rest');
+  check(!/ERROR/.test(await $('#status')), 'stop shows no error: ' + await $('#status'));
+
+  await page.type('#text', 'draft');
+  await page.click('#clear');
+  check((await $('#text')) === '', 'clear empties the box');
+
+  requests.length = 0;
+  t = Date.now();
+  await page.reload();
+  await ready();
+  check(/READY/.test(await $('#mode')), `reload auto-loads saved voice (${Date.now() - t} ms)`);
+  check(!requests.some((u) => /download\.moonshine\.ai|\/voices\//.test(u)), 'reload re-downloads no model files');
+
+  await page.select('#voice', 'en_GB-jenny_dioco-medium');
+  await page.click('#load');
+  await ready();
+  check(/JENNY/i.test(await $('#mode')), 'switching to a British voice works');
+  check((await speakAndHear('Could I have a cup of tea?')).state === 'running', 'British voice speaks');
+
+  await page.click('#forget');
+  check((await page.$$('#history button')).length === 0, 'clear history empties the list');
+  check(errors.length === 0, 'no console errors ' + errors.join(' | '));
+} finally {
+  await browser.close();
+  server.close();
+  rmSync(profile, { recursive: true, force: true });
+}
+process.exit(failed ? 1 : 0);
