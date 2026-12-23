@@ -385,10 +385,10 @@ try {
     await page.waitForFunction((k) => window.htmlPlayed.length > k, { timeout: 60000 }, n);
     return { ms: Date.now() - t0, url: await page.evaluate(() => window.htmlPlayed.at(-1)) };
   }
-  await page.goto(base + '?debug&audio=html' + (sopranoBase && '&sopranoBase=' + encodeURIComponent(sopranoBase)) + (process.env.SOPRANO_DEVICE ? '&sopranoDevice=' + process.env.SOPRANO_DEVICE : ''));
+  await page.goto(base + '?debug&audio=html' + (pocketBase && '&pocketBase=' + encodeURIComponent(pocketBase)) + (process.env.POCKET_DEVICE ? '&pocketDevice=' + process.env.POCKET_DEVICE : '') + (sopranoBase && '&sopranoBase=' + encodeURIComponent(sopranoBase)) + (process.env.SOPRANO_DEVICE ? '&sopranoDevice=' + process.env.SOPRANO_DEVICE : ''));
   check(/audio backend: html/.test(await $('#log')), 'HTML5 audio backend activates via ?audio=html');
 
-  // Soprano streaming chunks coalesced into 32 kHz WAV blobs.
+  // Soprano sentence-level WAV blob (no mid-sentence <audio> cuts).
   await page.select('#voice', 'soprano:default');
   await page.click('#load');
   await ready();
@@ -397,6 +397,17 @@ try {
   check(/play html \([^)]*32000Hz, peak=0\.[1-9]|peak=1\.00/.test(await $('#log')), 'HTML5 audio: Soprano logs non-zero PCM peak at 32 kHz');
   await page.waitForFunction((u) => window.revokedBlobs.includes(u), { timeout: 15000 }, hs.url);
   check(await page.evaluate((u) => window.revokedBlobs.includes(u), hs.url), 'HTML5 audio: blob URL is revoked when playback finishes');
+  check((await page.evaluate(() => window.htmlPlayed.length)) === 1, 'HTML5 audio: Soprano plays a full sentence as one seamless WAV blob');
+
+  // Pocket sentence-level WAV blob (consistent with Soprano/Kitten/Piper on HTML5 <audio>).
+  await page.select('#voice', 'pocket:alba');
+  await page.click('#load');
+  await ready();
+  const beforePocketHtml = await page.evaluate(() => window.htmlPlayed.length);
+  const hpk = await speakHtml('Could you open the window, please?');
+  check(hpk.url.startsWith('blob:'), `HTML5 audio: Pocket speaks (${hpk.ms} ms)`);
+  await page.waitForFunction((u) => window.revokedBlobs.includes(u), { timeout: 15000 }, hpk.url);
+  check((await page.evaluate((k) => window.htmlPlayed.length - k, beforePocketHtml)) === 1, 'HTML5 audio: Pocket plays a full sentence as one seamless WAV blob');
 
   // Kitten pico normal + word mode on HTML5 <audio>.
   await page.select('#voice', 'kitten:pico:Otis');

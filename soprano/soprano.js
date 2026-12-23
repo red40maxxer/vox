@@ -40,7 +40,7 @@ export async function loadSoprano({
       try {
         const first = !item.started;
         item.started = true;
-        audio.push(m.audio, m.sampleRate, { gap: first ? WORD_GAP : 0, adaptive: !first });
+        audio.push(m.audio, m.sampleRate, { gap: first ? WORD_GAP : 0, adaptive: !first, flush: !!m.flush });
       } catch (e) {
         worker.postMessage({ type: 'cancel', id: m.id });
         pending.delete(m.id);
@@ -64,6 +64,7 @@ export async function loadSoprano({
     device,
     ortBase: new URL(ortBase, location.href).href,
     threads,
+    stream: audio.backend !== 'html',
   });
   const backend = await ready;
 

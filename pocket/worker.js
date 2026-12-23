@@ -291,6 +291,7 @@ async function say(item) {
       postMessage({ type: 'chunk', id: item.id, audio, sampleRate: man.sample_rate }, [audio.buffer]);
     });
     if (item.cancelled) return;
+    postMessage({ type: 'flush', id: item.id });
   }
   postMessage({ type: 'done', id: item.id, stats: { frames, firstMs, totalMs: Math.round(performance.now() - t0) } });
 }

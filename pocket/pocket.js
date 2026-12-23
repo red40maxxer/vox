@@ -45,6 +45,8 @@ export async function loadPocket({
         pending.delete(m.id);
         item.reject(e);
       }
+    } else if (item && m.type === 'flush') {
+      audio.flush();
     } else if (item) {
       pending.delete(m.id);
       if (m.type === 'done') {

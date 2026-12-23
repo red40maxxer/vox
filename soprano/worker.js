@@ -17,8 +17,9 @@ const VOCAB_SIZE = 8192;
 const MAX_POSITIONS = 512;
 const REP_PENALTY = 1.2;
 const RECEPTIVE_FIELD = 4;
-const FIRST_CHUNK_TOKENS = 4;
+const FIRST_CHUNK_TOKENS = 8; // 512 ms initial WebAudio buffer prevents first-chunk underrun
 const STREAM_CHUNK_TOKENS = 8;
+const SENTENCE_MAX_CHUNK_TOKENS = 64; // ~4.1 s safety cap for very long unpunctuated sentences in sentence mode
 const HALLUCINATION_DIFF_THRESHOLD = 300;
 const HALLUCINATION_MAX_RUN = 16;
 
@@ -29,7 +30,7 @@ const ASSETS = [
   ['onnx/soprano_decoder_int8.onnx', 30793092],
 ];
 
-let ort, backbone, decoder, tokenizer, backend;
+let ort, backbone, decoder, tokenizer, backend, streamChunks = true;
 let queue = [], current = null, busy = false, failures = 0;
 
 const message = (e) => String(e?.message ?? e);
@@ -78,7 +79,8 @@ function l1Diff(a, b) {
   return sum;
 }
 
-async function load({ base, device = 'wasm', ortBase, threads }) {
+async function load({ base, device = 'wasm', ortBase, threads, stream = true }) {
+  streamChunks = stream;
   let gpu = device === 'webgpu' && await hasAdapter();
   let note = '';
 
@@ -203,7 +205,7 @@ async function synthSentence(sentence, cancelled, onChunk, maxTokensOverride) {
   let repeatRun = 0;
   let fresh = true;
 
-  const emitIntervalRange = async (targetInterval) => {
+  const emitIntervalRange = async (targetInterval, isFinal = false) => {
     const total = windowBase + window.length;
     if (total < 2 || targetInterval <= emitted) return true;
     const winStart = Math.max(windowBase, emitted - RECEPTIVE_FIELD);
@@ -220,7 +222,12 @@ async function synthSentence(sentence, cancelled, onChunk, maxTokensOverride) {
         for (let k = 0; k < fade; k++) chunk[k] *= k / fade;
         fresh = false;
       }
-      onChunk(chunk);
+      if (!streamChunks && isFinal) {
+        // Gentle 5 ms fade-out ensures a clean tail at sentence/blob boundaries on HTML5 <audio>.
+        const fade = Math.min(chunk.length, SAMPLE_RATE / 200);
+        for (let k = 0; k < fade; k++) chunk[chunk.length - 1 - k] *= k / fade;
+      }
+      onChunk(chunk, isFinal || !streamChunks);
     }
     emitted = targetInterval;
     // Discard hidden states outside the left receptive field to bound memory to O(1).
@@ -269,11 +276,15 @@ async function synthSentence(sentence, cancelled, onChunk, maxTokensOverride) {
         prevHidden = h;
 
         // Stream chunks once enough right-context tokens have accumulated.
+        // In sentence mode (HTML5 <audio> on iOS), decode each sentence in one pass so playback
+        // never hits a mid-sentence <audio> track-switch gap (only splitting >4 s run-ons).
         const total = windowBase + window.length;
-        const needed = emitted === 0 ? FIRST_CHUNK_TOKENS : STREAM_CHUNK_TOKENS;
+        const needed = streamChunks
+          ? (emitted === 0 ? FIRST_CHUNK_TOKENS : STREAM_CHUNK_TOKENS)
+          : SENTENCE_MAX_CHUNK_TOKENS;
         const readyTarget = total - RECEPTIVE_FIELD;
         if (readyTarget - emitted >= needed) {
-          if (!(await emitIntervalRange(readyTarget))) return;
+          if (!(await emitIntervalRange(readyTarget, false))) return;
         }
       }
 
@@ -284,7 +295,7 @@ async function synthSentence(sentence, cancelled, onChunk, maxTokensOverride) {
 
     // Flush the remaining tail of the sentence.
     const finalTarget = windowBase + window.length - 1;
-    await emitIntervalRange(finalTarget);
+    await emitIntervalRange(finalTarget, true);
   } finally {
     Object.values(past).forEach(free);
   }
@@ -297,10 +308,10 @@ async function say(item) {
   let firstMs = null;
 
   for (const sentence of prepareSentences(item.text)) {
-    await synthSentence(sentence, cancelled, (audio) => {
+    await synthSentence(sentence, cancelled, (audio, flush) => {
       chunks++;
       firstMs ??= Math.round(performance.now() - t0);
-      postMessage({ type: 'chunk', id: item.id, audio, sampleRate: SAMPLE_RATE }, [audio.buffer]);
+      postMessage({ type: 'chunk', id: item.id, audio, sampleRate: SAMPLE_RATE, flush }, [audio.buffer]);
     });
     if (item.cancelled) return;
   }
