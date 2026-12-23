@@ -1,13 +1,22 @@
-// Main-thread side of the Pocket TTS engine: owns the worker and schedules its audio.
-const WORD_GAP = 0.1; // seconds between items that queue up back to back
+// Main-thread side of the Pocket TTS engine: owns the worker and pushes audio to an AudioPlayer.
+import { createAudioPlayer, WORD_GAP } from '../lib/audio.js';
+
 const isIOS = typeof navigator !== 'undefined' && (/iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
 
 // base: model folder URL ending in '/', holding manifest.json. device: 'auto' | 'webgpu' | 'wasm'.
-export async function loadPocket({ base, voice, onProgress, ortBase = new URL('../vendor/onnxruntime-web-1.31.1/', import.meta.url), device = 'auto', threads = isIOS ? 1 : undefined }) {
+export async function loadPocket({
+  base,
+  voice,
+  onProgress,
+  ortBase = new URL('../vendor/onnxruntime-web-1.31.1/', import.meta.url),
+  device = 'auto',
+  threads = isIOS ? 1 : undefined,
+  player,
+}) {
+  const audio = player ?? createAudioPlayer({ isIOS });
   const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-  const pending = new Map(), playing = new Set(); // id -> item being generated or queued; audio sources
-  // lead: extra head start, grown each time playback runs dry mid-item (a device slower than real time)
-  let ctx, at = 0, lead = 0, nextId = 0, broken = false, closed = false, lastActivity = 0;
+  const pending = new Map(); // id -> item being generated or queued
+  let nextId = 0, broken = false, closed = false, lastActivity = 0;
   let loaded, failed;
   const ready = new Promise((resolve, reject) => { loaded = resolve; failed = reject; });
 
@@ -19,26 +28,6 @@ export async function loadPocket({ base, voice, onProgress, ortBase = new URL('.
     worker.terminate();
   };
 
-  function play(item, audio, sampleRate) {
-    lastActivity = Date.now();
-    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
-    const buf = ctx.createBuffer(1, audio.length, sampleRate);
-    buf.copyToChannel(audio, 0);
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(ctx.destination);
-    at += item.started ? 0 : WORD_GAP;
-    if (at < ctx.currentTime) {
-      if (item.started) lead = Math.min(lead + 0.1, 0.6);
-      at = ctx.currentTime + lead;
-    }
-    item.started = true;
-    src.start(at);
-    at += buf.duration;
-    playing.add(src);
-    src.onended = () => playing.delete(src);
-  }
-
   worker.onerror = (e) => die(new Error(e.message || 'Pocket TTS worker failed to start'));
   worker.onmessage = ({ data: m }) => {
     if (m.type === 'progress') return onProgress?.(m.fraction);
@@ -46,8 +35,11 @@ export async function loadPocket({ base, voice, onProgress, ortBase = new URL('.
     if (m.type === 'error' && m.id === undefined) return die(new Error(m.message));
     const item = pending.get(m.id); // gone after stop(): late audio is dropped
     if (item && m.type === 'chunk') {
+      lastActivity = Date.now();
       try {
-        play(item, m.audio, m.sampleRate);
+        const first = !item.started;
+        item.started = true;
+        audio.push(m.audio, m.sampleRate, { gap: first ? WORD_GAP : 0, adaptive: !first });
       } catch (e) {
         worker.postMessage({ type: 'cancel', id: m.id });
         pending.delete(m.id);
@@ -55,8 +47,12 @@ export async function loadPocket({ base, voice, onProgress, ortBase = new URL('.
       }
     } else if (item) {
       pending.delete(m.id);
-      if (m.type === 'done') item.resolve();
-      else item.reject(new Error(m.message));
+      if (m.type === 'done') {
+        audio.flush();
+        item.resolve();
+      } else {
+        item.reject(new Error(m.message));
+      }
     }
     if (m.type === 'error' && m.fatal) die(new Error(m.message));
   };
@@ -66,7 +62,6 @@ export async function loadPocket({ base, voice, onProgress, ortBase = new URL('.
 
   function send(text, after) {
     if (broken || closed) return Promise.reject(new Error('Pocket TTS is not running'));
-    ctx ??= new AudioContext();
     const id = ++nextId;
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject });
@@ -76,19 +71,16 @@ export async function loadPocket({ base, voice, onProgress, ortBase = new URL('.
 
   return {
     backend,
-    get isTalking() { return playing.size > 0; },
+    get isTalking() { return audio.isTalking; },
     get broken() { return broken; },
-    get lastActivity() { return lastActivity; },
-    audioContext(c) { if (c !== ctx) at = 0; ctx = c; return this; },
+    get lastActivity() { return Math.max(lastActivity, audio.lastActivity); },
     say(text) { return send(text); },
     sayWord(word) { return send(word, 1); },
     stop() {
       if (!broken && !closed) worker.postMessage({ type: 'cancelAll' });
       pending.forEach((p) => p.resolve());
       pending.clear();
-      playing.forEach((s) => s.stop());
-      playing.clear();
-      at = 0;
+      audio.stop();
     },
     close() {
       this.stop();

@@ -84,7 +84,7 @@
   <pre id="log" class="small"></pre>
 </main>
 <script type="module">
-import { createAudioManager } from './lib/audio.js';
+import { createAudioPlayer, WORD_GAP } from './lib/audio.js';
 
 const LIB = './vendor/moonshine-0.1.6/index.js';
 const KITTEN = './vendor/kitten-tts-web-fccee91/dist/index.js', ORT = './vendor/onnxruntime-web-1.31.1/ort.wasm.min.mjs';
@@ -105,14 +105,13 @@ const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform 
 const isOOM = (e) => /out of memory|\boom\b|bad_alloc|allocation failed|memory access out of bounds|out of bounds memory|webassembly\.memory|could not allocate|cannot allocate|aborted\(/i.test(String(e?.message ?? e));
 let tts = null, speakId = 0, loadGen = 0, moonshine = false, oomFailed = false, history = JSON.parse(localStorage.history || '[]');
 let wordMode = localStorage.wordMode === '1', spoken = [], modeLabel = 'SYSTEM VOICE', progressAt = 0;
-const WORD_GAP = 0.1; // seconds between words that queue up back to back
 
 const show = (msg) => { $('bar').hidden = true; $('status').textContent = msg; };
 const bar = (f) => { show(''); $('bar').hidden = false; $('bar').value = Math.min(f, 0.99); };
-const log = new URLSearchParams(location.search).has('debug')
+const log = qs.has('debug')
   ? (msg) => { $('log').textContent = `${new Date().toLocaleTimeString()} ${msg}\n` + $('log').textContent; }
   : () => {};
-const audio = createAudioManager({ isIOS, isBusy: () => !!tts?.isTalking, onBeforeReplace: () => stop(), onLog: log });
+const player = createAudioPlayer({ mode: qs.get('audio') || 'auto', isIOS, onBeforeReplace: () => stop(), onLog: log });
 const isGB = (id) => id.startsWith('en_GB');
 // Moonshine hangs silently at 10 s; Kitten/Pocket/Soprano can take longer on phones, so give them a wider watchdog
 const stallMs = () => (/^(kitten|pocket|soprano):/.test(localStorage.voice) ? 25000 : 10000);
@@ -139,6 +138,7 @@ function renderHistory() {
 function stop() {
   speakId++;
   tts?.stop();
+  player.stop();
   // WebKit drops the next utterance after a needless cancel()
   if (window.speechSynthesis?.speaking || window.speechSynthesis?.pending) speechSynthesis.cancel();
 }
@@ -184,7 +184,7 @@ function reloadCleanly(afterSpeech) {
 }
 
 function speakNeural(t) {
-  const ctx = audio.acquire(true);
+  player.unlock(true);
   const id = speakId, started = Date.now(), engine = tts;
   let done = false;
   const fallback = (why) => {
@@ -196,24 +196,20 @@ function speakNeural(t) {
     // over a one-word error would silently drop the words queued behind it
     if (tts === engine && engine.broken !== false) loadVoice(localStorage.voice, { afterSpeech: true });
   };
-  log(`speak (neural, audio ${ctx.state}, t=${ctx.currentTime.toFixed(2)})`);
-  tts.audioContext(ctx);
+  log(`speak (neural, ${player.backend} ${player.state}, t=${player.currentTime.toFixed(2)})`);
   (wordMode && tts.sayWord ? tts.sayWord(t) : tts.say(t)).then(
     () => {
       done = true;
-      audio.notifyActivity();
-      const tEnd = ctx.currentTime;
-      log(`spoken in ${Date.now() - started} ms (${ctx.state}, t=${tEnd.toFixed(2)}, talking=${tts?.isTalking})`);
-      setTimeout(() => { if (audio.current === ctx) log(`+500ms: ${ctx.state}, t=${ctx.currentTime.toFixed(2)}, talking=${tts?.isTalking}`); }, 500);
+      log(`spoken in ${Date.now() - started} ms (${player.state}, t=${player.currentTime.toFixed(2)}, talking=${player.isTalking})`);
     },
     (e) => fallback('neural voice error: ' + e.message)).finally(() => { progressAt = Date.now(); });
   // Catch silently dead/frozen workers (Moonshine hangs at 10 s; Kitten/Pocket/Soprano get a wider 25 s window).
   // A word queued behind others keeps waiting while earlier words or chunks still make progress.
   const limit = stallMs();
   const watch = () => setTimeout(() => {
-    if (done || id !== speakId || audio.backgroundedAt > started) return;
-    const last = Math.max(progressAt, tts?.lastActivity ?? 0);
-    if (tts?.isTalking || Date.now() - last < limit) return watch();
+    if (done || id !== speakId || player.backgroundedAt > started) return;
+    const last = Math.max(progressAt, tts?.lastActivity ?? 0, player.lastActivity);
+    if (player.isTalking || Date.now() - last < limit) return watch();
     fallback('neural voice stalled');
   }, limit);
   watch();
@@ -231,41 +227,93 @@ function systemSay(t) {
   log('speak (built-in voice)');
 }
 
-async function loadKitten(id) {
+async function loadKitten(id, audio) {
   const [, model, name] = id.split(':'), seen = {};
   const { KittenTTS } = await import(KITTEN);
   const k = await KittenTTS.load({ model, weights: 'int4', ortUrl: ORT, voicePack: `voices/kitten-${model}-${name.toLowerCase()}.npz`, onProgress: (p) => {
     seen[p.url] = p.loaded;
     progress(model === 'pico' ? 8 : 13)(Object.values(seen).reduce((a, b) => a + b, 0));
   } });
-  const playing = new Set(), aborts = new Set();
-  let ctx, at = 0; // playhead shared by every say(), so queued words play in turn
+  const aborts = new Set();
   return {
-    get isTalking() { return playing.size > 0; },
+    get isTalking() { return audio.isTalking; },
     get broken() { return k.closedError != null; },
-    audioContext(c) { if (c !== ctx) at = 0; ctx = c; return this; },
-    stop() { aborts.forEach((a) => a.abort()); aborts.clear(); playing.forEach((s) => s.stop()); playing.clear(); at = 0; },
+    get lastActivity() { return audio.lastActivity; },
+    stop() { aborts.forEach((a) => a.abort()); aborts.clear(); audio.stop(); },
     async say(t) {
       const abort = new AbortController();
       aborts.add(abort);
       try {
         for await (const c of k.stream(t, { voice: name, signal: abort.signal })) {
+          if (abort.signal.aborted) break;
           progressAt = Date.now();
-          if (ctx.state === 'suspended') ctx.resume().catch(() => {});
-          const buf = ctx.createBuffer(1, c.audio.length, c.sampleRate);
-          buf.copyToChannel(c.audio, 0);
-          const src = ctx.createBufferSource();
-          src.buffer = buf;
-          src.connect(ctx.destination);
-          at = Math.max(at + (c.index ? 0.15 : WORD_GAP), ctx.currentTime);
-          src.start(at);
-          at += buf.duration;
-          playing.add(src);
-          src.onended = () => playing.delete(src);
+          audio.push(c.audio, c.sampleRate, { gap: c.index ? 0.15 : WORD_GAP, flush: true });
         }
       } finally { aborts.delete(abort); }
     },
     close() { this.stop(); k.dispose(); },
+  };
+}
+
+async function loadPiper(id, audio) {
+  if (!crossOriginIsolated) throw new Error('page is not cross-origin isolated (COOP/COEP headers missing)');
+  moonshine = true;
+  const { TextToSpeech, AssetDownloader } = await import(LIB);
+  const t = new TextToSpeech().language(isGB(id) ? 'en_gb' : 'en_us');
+  const files = await new AssetDownloader({ onProgress: progress(37) }).downloadNamedFiles({
+    'en_us/dict_filtered_heteronyms.tsv': G2P + 'dict_filtered_heteronyms.tsv',
+    'en_us/g2p-config.json': G2P + 'g2p-config.json',
+    'en_us/oov/model.ort': G2P + 'oov/model.ort',
+    'en_us/oov/onnx-config.json': G2P + 'oov/onnx-config.json',
+    'piper/onnx': `voices/${id}.ort.gz`,
+    'piper/onnx.json': `voices/${id}.onnx.json`,
+  });
+  files.set('piper/onnx', await gunzip(files.get('piper/onnx')));
+  t.voice('piper_' + id).assets(files);
+  await t.load();
+
+  let gen = 0, lastActivity = 0;
+  const synth = (s) => (t.workerHost ? t.workerHost.synthesize(s) : Promise.resolve(t.synthesize(s)));
+
+  return {
+    get isTalking() { return audio.isTalking; },
+    get lastActivity() { return Math.max(lastActivity, audio.lastActivity); },
+    stop() {
+      gen++;
+      audio.stop();
+    },
+    async say(text) {
+      const g = gen;
+      const sentences = t.splitUtterances(text);
+      if (!sentences.length) return;
+      let pending;
+      for (let i = 0; i < sentences.length; i++) {
+        const result = await (pending ?? synth(sentences[i]));
+        pending = undefined;
+        if (g !== gen) return;
+        lastActivity = Date.now();
+        progressAt = lastActivity;
+        const played = audio.push(result.audio, result.sampleRate, { gap: i ? 0 : WORD_GAP, flush: true });
+        if (i + 1 < sentences.length) {
+          pending = synth(sentences[i + 1]);
+          pending.catch(() => {});
+        }
+        await played;
+        if (g !== gen) return;
+      }
+    },
+    async sayWord(word) {
+      const g = gen;
+      const result = await synth(word);
+      if (g !== gen) return;
+      lastActivity = Date.now();
+      progressAt = lastActivity;
+      await audio.push(result.audio, result.sampleRate, { gap: WORD_GAP, flush: true });
+    },
+    close() {
+      this.stop();
+      t.close();
+    },
   };
 }
 
@@ -287,42 +335,15 @@ async function loadVoice(id, { afterSpeech = false } = {}) {
     if (hadEngine && isIOS) await new Promise((r) => setTimeout(r, 250));
     if (gen !== loadGen) return;
     let t;
-    if (id.startsWith('kitten:')) t = await loadKitten(id);
+    if (id.startsWith('kitten:')) t = await loadKitten(id, player);
     else if (id.startsWith('pocket:')) {
       const { loadPocket } = await import(POCKET);
-      t = await loadPocket({ base: POCKET_MODEL, voice: id.split(':')[1], device: POCKET_DEVICE, threads: POCKET_THREADS, onProgress: bar });
+      t = await loadPocket({ base: POCKET_MODEL, voice: id.split(':')[1], device: POCKET_DEVICE, threads: POCKET_THREADS, onProgress: bar, player });
     } else if (id.startsWith('soprano:')) {
       const { loadSoprano } = await import(SOPRANO);
-      t = await loadSoprano({ base: SOPRANO_MODEL, device: SOPRANO_DEVICE, threads: SOPRANO_THREADS, onProgress: bar });
+      t = await loadSoprano({ base: SOPRANO_MODEL, device: SOPRANO_DEVICE, threads: SOPRANO_THREADS, onProgress: bar, player });
     } else {
-      if (!crossOriginIsolated) throw new Error('page is not cross-origin isolated (COOP/COEP headers missing)');
-      moonshine = true;
-      const { TextToSpeech, AssetDownloader } = await import(LIB);
-      t = new TextToSpeech().language(isGB(id) ? 'en_gb' : 'en_us');
-      const files = await new AssetDownloader({ onProgress: progress(37) }).downloadNamedFiles({
-        'en_us/dict_filtered_heteronyms.tsv': G2P + 'dict_filtered_heteronyms.tsv',
-        'en_us/g2p-config.json': G2P + 'g2p-config.json',
-        'en_us/oov/model.ort': G2P + 'oov/model.ort',
-        'en_us/oov/onnx-config.json': G2P + 'oov/onnx-config.json',
-        'piper/onnx': `voices/${id}.ort.gz`,
-        'piper/onnx.json': `voices/${id}.onnx.json`,
-      });
-      files.set('piper/onnx', await gunzip(files.get('piper/onnx')));
-      t.voice('piper_' + id).assets(files);
-      await t.load();
-      // Reset Moonshine's playhead whenever a fresh AudioContext is supplied, or playOne() schedules
-      // audio at the old context's elapsed timestamp (minutes in the future -> total silence).
-      const setCtx = t.audioContext.bind(t);
-      t.audioContext = (c) => { if (c !== t.context) t.playbackTail = 0; return setCtx(c); };
-      // say() would play a word that finishes synthesizing after stop(), and replays its cache ahead
-      // of words still synthesizing; word mode uses the worker directly and drops stopped words
-      let gen = 0;
-      const halt = t.stop.bind(t);
-      t.stop = () => { gen++; halt(); };
-      t.sayWord = async (w) => {
-        const g = gen, r = await (t.workerHost?.synthesize(w) ?? t.synthesize(w));
-        if (g === gen) await t.playChunk(r);
-      };
+      t = await loadPiper(id, player);
     }
     if (gen !== loadGen) return t.close();
     tts = t;
@@ -360,11 +381,11 @@ $('words').onclick = () => {
   wordMode = !wordMode;
   localStorage.wordMode = wordMode ? '1' : '';
   setMode();
-  if (wordMode && tts) audio.acquire(true);
+  if (wordMode && tts) player.unlock(true);
   text.focus();
 };
 // In word mode, input/compositionend are not trusted iOS audio gestures; unlock on tapping the box.
-text.addEventListener('pointerdown', () => { if (wordMode && tts) audio.acquire(true); });
+text.addEventListener('pointerdown', () => { if (wordMode && tts) player.unlock(true); });
 // read words from the value, not keydown: phone keyboards send "Unidentified" keys and autocorrect at the space
 text.oninput = (e) => wordMode && !e.isComposing && speakWords(false);
 text.addEventListener('compositionend', () => wordMode && speakWords(false));

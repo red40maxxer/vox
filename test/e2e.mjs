@@ -30,8 +30,9 @@ page.on('pageerror', (e) => errors.push(e.message));
 page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
 page.on('request', (r) => requests.push(r.url()));
 await page.evaluateOnNewDocument(() => {
-  // Record what would be heard: neural audio buffers and system-voice utterances.
+  // Record what would be heard: neural audio buffers, HTML5 <audio> blobs, and system-voice utterances.
   window.played = []; window.starts = []; window.sys = []; window.ctxs = []; window.workers = [];
+  window.htmlPlayed = []; window.htmlUnlocks = 0; window.revokedBlobs = [];
   const AC = window.AudioContext;
   window.AudioContext = class extends AC { constructor(...a) { super(...a); window.ctxs.push(this); } };
   // said: texts sent to the Pocket worker; done: how many it finished generating
@@ -43,6 +44,14 @@ await page.evaluateOnNewDocument(() => {
   };
   const start = AudioBufferSourceNode.prototype.start;
   AudioBufferSourceNode.prototype.start = function (...a) { if (this.buffer?.length > 1) { window.played.push(this.context.state); window.starts.push(a[0] ?? 0); } return start.apply(this, a); }; // skip the 1-sample iOS unlock sound
+  const htmlPlay = HTMLAudioElement.prototype.play;
+  HTMLAudioElement.prototype.play = function (...a) {
+    if (this.src.startsWith('blob:')) window.htmlPlayed.push(this.src);
+    else if (this.src.startsWith('data:audio/wav')) window.htmlUnlocks++;
+    return htmlPlay.apply(this, a);
+  };
+  const revoke = URL.revokeObjectURL.bind(URL);
+  URL.revokeObjectURL = (u) => { if (String(u).startsWith('blob:')) window.revokedBlobs.push(u); return revoke(u); };
   speechSynthesis.speak = (u) => window.sys.push(u.text);
 });
 
@@ -366,6 +375,73 @@ try {
   await page.evaluate(() => { localStorage.voice = 'kitten:nano:Serena'; });
   await page.reload();
   check((await $('#voice')) === 'en_US-joe-medium' && (await $('#mode')) === 'SYSTEM VOICE' && (await $('#status')) === '', 'a removed saved voice falls back cleanly to Joe');
+
+  // HTML5 <audio> backend (?audio=html — default on iOS): zero AudioContext usage, WAV blobs on <audio>.
+  async function speakHtml(txt) {
+    const n = await page.evaluate(() => window.htmlPlayed.length);
+    await page.type('#text', txt);
+    const t0 = Date.now();
+    await page.click('#speak');
+    await page.waitForFunction((k) => window.htmlPlayed.length > k, { timeout: 60000 }, n);
+    return { ms: Date.now() - t0, url: await page.evaluate(() => window.htmlPlayed.at(-1)) };
+  }
+  await page.goto(base + '?debug&audio=html' + (sopranoBase && '&sopranoBase=' + encodeURIComponent(sopranoBase)) + (process.env.SOPRANO_DEVICE ? '&sopranoDevice=' + process.env.SOPRANO_DEVICE : ''));
+  check(/audio backend: html/.test(await $('#log')), 'HTML5 audio backend activates via ?audio=html');
+
+  // Soprano streaming chunks coalesced into 32 kHz WAV blobs.
+  await page.select('#voice', 'soprano:default');
+  await page.click('#load');
+  await ready();
+  const hs = await speakHtml('Could you open the window, please?');
+  check(hs.url.startsWith('blob:') && (await page.evaluate(() => window.htmlUnlocks >= 1)), `HTML5 audio: Soprano unlocks and plays WAV blob (${hs.ms} ms)`);
+  check(/play html \([^)]*32000Hz, peak=0\.[1-9]|peak=1\.00/.test(await $('#log')), 'HTML5 audio: Soprano logs non-zero PCM peak at 32 kHz');
+  await page.waitForFunction((u) => window.revokedBlobs.includes(u), { timeout: 15000 }, hs.url);
+  check(await page.evaluate((u) => window.revokedBlobs.includes(u), hs.url), 'HTML5 audio: blob URL is revoked when playback finishes');
+
+  // Kitten pico normal + word mode on HTML5 <audio>.
+  await page.select('#voice', 'kitten:pico:Otis');
+  await page.click('#load');
+  await ready();
+  const hk = await speakHtml('Hello there.');
+  check(hk.url.startsWith('blob:'), `HTML5 audio: Kitten speaks (${hk.ms} ms)`);
+  await page.waitForFunction((u) => window.revokedBlobs.includes(u), { timeout: 15000 }, hk.url);
+  await page.click('#words');
+  let hw = await page.evaluate(() => window.htmlPlayed.length);
+  await page.type('#text', 'Water ');
+  await page.waitForFunction((k) => window.htmlPlayed.length > k, { timeout: 30000 }, hw);
+  check(true, 'HTML5 audio: Kitten word mode speaks a word at the space');
+  await page.waitForFunction(() => window.revokedBlobs.includes(window.htmlPlayed.at(-1)), { timeout: 15000 });
+  hw = await page.evaluate(() => window.htmlPlayed.length);
+  await page.type('#text', 'please now');
+  await page.waitForFunction((k) => window.htmlPlayed.length > k, { timeout: 30000 }, hw);
+  await page.waitForFunction(() => window.revokedBlobs.includes(window.htmlPlayed.at(-1)), { timeout: 15000 });
+  await page.keyboard.press('Enter');
+  await page.waitForFunction((k) => window.htmlPlayed.length > k + 1, { timeout: 30000 }, hw);
+  check((await $('#text')) === '', 'HTML5 audio: word mode Enter speaks last word and clears box');
+  await page.click('#words');
+
+  // Piper on HTML5 <audio>: stop() cancels remaining sentences & revokes blob; backgrounding re-unlocks.
+  await page.select('#voice', 'en_US-joe-medium');
+  await page.click('#load');
+  await ready();
+  const hp = await speakHtml('One long sentence goes here for a while. Another sentence follows it. And a third one.');
+  await page.click('#stop');
+  const afterStopCount = await page.evaluate(() => window.htmlPlayed.length);
+  check(await page.evaluate((u) => window.revokedBlobs.includes(u), hp.url), 'HTML5 audio: stop() immediately revokes active blob URL');
+  await new Promise((res) => setTimeout(res, 2500));
+  check(await page.evaluate((k) => window.htmlPlayed.length === k, afterStopCount), 'HTML5 audio: stop() cancels remaining Piper sentences');
+  const u0 = await page.evaluate(() => {
+    const prev = window.htmlUnlocks;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+    return prev;
+  });
+  const hbg = await speakHtml('After switching apps.');
+  check(hbg.url.startsWith('blob:') && (await page.evaluate((k) => window.htmlUnlocks > k, u0)), 'HTML5 audio: re-unlocks and plays after backgrounding');
+  check((await page.evaluate(() => window.ctxs.length)) === 0, 'HTML5 audio: zero AudioContexts created across all engines');
+
   check(errors.length === 0, 'no console errors ' + errors.join(' | '));
 } finally {
   await browser.close();
