@@ -179,9 +179,17 @@ function encode(text) {
   return ids;
 }
 
-const OPENERS = `"'\u201c\u2018([\u00ab`, CLOSERS = `"'\u201d\u2019)]\u00bb`;
+const OPENERS = `"'\u201c\u2018(\\[\u00ab`, CLOSERS = `"'\u201d\u2019)\\]\u00bb`;
 function prepare(text) {
-  text = text.trim().replace(/[\n\r]/g, ' ').replace(/  /g, ' ');
+  // Pocket's SentencePiece vocab only has ASCII apostrophes/quotes and "..." (not iOS smart
+  // punctuation); byte-falling back on curly ’ breaks contractions, and Ok/ok splits into "O"+"k".
+  text = text
+    .replace(/[\u2018\u2019\u02bc]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/\u2026/g, '...')
+    .replace(/[\s\u00a0\u2000-\u200b\u202f]+/g, ' ')
+    .trim()
+    .replace(/\b(?:o\.k\.(?![\p{L}\p{N}])|ok\b)/giu, 'okay');
   const guess = text.split(/\s+/).length <= 4 ? 3 : 1;
   const st = text.length - text.replace(new RegExp(`^[${OPENERS}]+`), '').length;
   if (st < text.length) text = text.slice(0, st) + text[st].toUpperCase() + text.slice(st + 1);
