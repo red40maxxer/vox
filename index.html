@@ -54,6 +54,7 @@
   <select id="voice" aria-label="Voice">
     <optgroup label="Pocket (US, best quality, slowest)">
       <option value="pocket:alba">US / Alba / male</option>
+      <option value="pocket:ruby">US / Ruby / male</option>
     </optgroup>
     <optgroup label="Soprano (US, 32 kHz, fast)">
       <option value="soprano:default">US / Soprano / female</option>
@@ -95,7 +96,7 @@ const SOPRANO = './soprano/soprano.js';
 // tries WebGPU with the smaller q4 set. The repo holds both sets; the worker picks one per backend
 const qs = new URLSearchParams(location.search), POCKET_DEVICE = qs.get('pocketDevice') === 'webgpu' ? 'webgpu' : 'wasm';
 const POCKET_THREADS = qs.has('pocketThreads') ? Number(qs.get('pocketThreads')) || undefined : undefined;
-const POCKET_MODEL = qs.get('pocketBase') || 'https://huggingface.co/0utsideness/pocket-tts-onnx-q4/resolve/5f9bca01d7bb66f0b88f62854b30c694cd8f9410/';
+const POCKET_MODEL = qs.get('pocketBase') || 'https://huggingface.co/0utsideness/pocket-tts-onnx-q4/resolve/33f11c7a4494bd5602d8cc2f67c42674f47a36ca/';
 const SOPRANO_DEVICE = qs.get('sopranoDevice') === 'webgpu' ? 'webgpu' : 'wasm';
 const SOPRANO_THREADS = qs.has('sopranoThreads') ? Number(qs.get('sopranoThreads')) || undefined : undefined;
 const SOPRANO_MODEL = qs.get('sopranoBase') || 'https://huggingface.co/KevinAHM/soprano-1.1-onnx/resolve/ad2dfcc6948048555906085b7efd159c169dbded/';
