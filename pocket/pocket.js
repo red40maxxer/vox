@@ -5,7 +5,8 @@ const WORD_GAP = 0.1; // seconds between items that queue up back to back
 export async function loadPocket({ base, voice, onProgress, ortBase = new URL('../vendor/onnxruntime-web-1.31.1/', import.meta.url), device = 'auto' }) {
   const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
   const pending = new Map(), playing = new Set(); // id -> item being generated or queued; audio sources
-  let ctx, at = 0, nextId = 0, broken = false, closed = false;
+  // lead: extra head start, grown each time playback runs dry mid-item (a device slower than real time)
+  let ctx, at = 0, lead = 0, nextId = 0, broken = false, closed = false;
   let loaded, failed;
   const ready = new Promise((resolve, reject) => { loaded = resolve; failed = reject; });
 
@@ -23,7 +24,11 @@ export async function loadPocket({ base, voice, onProgress, ortBase = new URL('.
     const src = ctx.createBufferSource();
     src.buffer = buf;
     src.connect(ctx.destination);
-    at = Math.max(at + (item.started ? 0 : WORD_GAP), ctx.currentTime);
+    at += item.started ? 0 : WORD_GAP;
+    if (at < ctx.currentTime) {
+      if (item.started) lead = Math.min(lead + 0.1, 0.6);
+      at = ctx.currentTime + lead;
+    }
     item.started = true;
     src.start(at);
     at += buf.duration;

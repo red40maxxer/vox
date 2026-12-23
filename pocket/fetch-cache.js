@@ -46,6 +46,9 @@ async function download(url, onBytes) {
     loaded += value.length;
     onBytes?.(loaded);
   }
+  // a connection that drops cleanly ends the stream early without an error; never cache a short file
+  const expected = Number(res.headers.get('content-length'));
+  if (expected && !res.headers.get('content-encoding') && loaded !== expected) throw new Error(`Fetch failed: got ${loaded} of ${expected} bytes for ${url}`);
   return {
     bytes: loaded === buf.length ? buf : buf.slice(0, loaded),
     type: res.headers.get('content-type') || 'application/octet-stream',
