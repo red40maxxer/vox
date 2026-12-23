@@ -1,6 +1,7 @@
 // End-to-end test in headless Chrome (phone viewport).
 // Usage: npm i --no-save puppeteer-core && node test/e2e.mjs
 // Set CHROME to your Chrome/Edge executable if it is not found.
+// Set BASE=https://your-site to test a deployment instead of a local server.
 import puppeteer from 'puppeteer-core';
 import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,7 +13,8 @@ const chrome = process.env.CHROME || [
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   '/usr/bin/google-chrome',
 ].find(existsSync);
-const server = serve(8799);
+const base = process.env.BASE || 'http://localhost:8799/';
+const server = process.env.BASE ? null : serve(8799);
 const profile = mkdtempSync(join(tmpdir(), 'vox-e2e-'));
 const browser = await puppeteer.launch({ executablePath: chrome, headless: 'new', userDataDir: profile });
 const page = await browser.newPage();
@@ -43,7 +45,7 @@ async function speakAndHear(text) {
 }
 
 try {
-  await page.goto('http://localhost:8799/');
+  await page.goto(base);
   check(await page.evaluate(() => crossOriginIsolated), 'page is cross-origin isolated');
   await page.type('#text', 'Hello');
   await page.keyboard.press('Enter');
@@ -94,7 +96,7 @@ try {
   check(errors.length === 0, 'no console errors ' + errors.join(' | '));
 } finally {
   await browser.close();
-  server.close();
+  server?.close();
   rmSync(profile, { recursive: true, force: true });
 }
 process.exit(failed ? 1 : 0);
