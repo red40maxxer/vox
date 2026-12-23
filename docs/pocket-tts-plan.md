@@ -6,13 +6,13 @@ Branch `feat/pocket-tts`. Agents edit only the files their track owns, and do no
 | Track | Owns | Output |
 |---|---|---|
 | Q: quantize + host | `scripts/pocket/*` | q4 ONNX set on HF `0utsideness/pocket-tts-onnx-q4`, pinned commit sha, manifest |
-| A: engine | `vendor/pocket-tts/worker.js`, `vendor/pocket-tts/pocket.js`, `vendor/onnxruntime-web-1.31.1/*` (add WebGPU build) | `loadPocket()` |
-| B: loader/cache | `vendor/pocket-tts/fetch-cache.js` | `cachedFetch()` |
+| A: engine | `pocket/worker.js`, `pocket/pocket.js`, `vendor/onnxruntime-web-1.31.1/*` (add WebGPU build) | `loadPocket()` |
+| B: loader/cache | `pocket/fetch-cache.js` | `cachedFetch()` |
 | C: UI + e2e | `index.html`, `test/e2e.mjs`, `README.md` | menu entry, wiring, checks |
 
 ## Contract
 
-`vendor/pocket-tts/fetch-cache.js` (B), usable in a worker and the page:
+`pocket/fetch-cache.js` (B), usable in a worker and the page:
 ```js
 // Fetches url via the Cache API (cache name 'pocket-tts-v1'). Cache hit = no network.
 // onBytes(loadedBytesForThisUrl) called as bytes arrive. Returns Uint8Array.
@@ -20,7 +20,7 @@ export async function cachedFetch(url, onBytes) {}
 ```
 Only URLs that are immutable (pinned HF commit, or versioned paths) go through it.
 
-`vendor/pocket-tts/pocket.js` (A):
+`pocket/pocket.js` (A):
 ```js
 // base: model folder URL ending in '/', containing manifest.json (spike format, volume-board/pocket-tts-onnx@1).
 // voice: voice key in manifest.voices (default manifest.default_voice).
@@ -45,3 +45,5 @@ Dev model: `spike/pocket/model/` (int8, local). Production: `https://huggingface
 ## Menu (C)
 New first `<optgroup label="Pocket (US, best quality, slowest)">` with `<option value="pocket:alba">US / Alba / female</option>`. Default voice unchanged.
 Credit Kyutai (Pocket TTS, CC BY 4.0) and Alba McKenna voice (CC BY 4.0) in README.
+
+Engine code lives in `pocket/`, not `vendor/`: `vendor/*` is served immutable for a year, so our own code there would never update for returning visitors.
