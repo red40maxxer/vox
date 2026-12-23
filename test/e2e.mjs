@@ -30,7 +30,7 @@ page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
 page.on('request', (r) => requests.push(r.url()));
 await page.evaluateOnNewDocument(() => {
   // Record what would be heard: neural audio buffers and system-voice utterances.
-  window.played = []; window.sys = []; window.ctxs = []; window.workers = [];
+  window.played = []; window.starts = []; window.sys = []; window.ctxs = []; window.workers = [];
   const AC = window.AudioContext;
   window.AudioContext = class extends AC { constructor(...a) { super(...a); window.ctxs.push(this); } };
   // said: texts sent to the Pocket worker; done: how many it finished generating
@@ -41,7 +41,7 @@ await page.evaluateOnNewDocument(() => {
     postMessage(m, ...a) { if (m?.type === 'say') window.said.push(m.text); super.postMessage(m, ...a); }
   };
   const start = AudioBufferSourceNode.prototype.start;
-  AudioBufferSourceNode.prototype.start = function (...a) { if (this.buffer?.length > 1) window.played.push(this.context.state); return start.apply(this, a); }; // skip the 1-sample iOS unlock sound
+  AudioBufferSourceNode.prototype.start = function (...a) { if (this.buffer?.length > 1) { window.played.push(this.context.state); window.starts.push(a[0] ?? 0); } return start.apply(this, a); }; // skip the 1-sample iOS unlock sound
   speechSynthesis.speak = (u) => window.sys.push(u.text);
 });
 
@@ -138,6 +138,13 @@ try {
   await page.waitForFunction((k) => window.played.length > k, { timeout: 30000 }, p0);
   await new Promise((res) => setTimeout(res, 1500));
   check(await page.evaluate((k) => window.played.length === k + 1, p0), 'a Piper word finished after stop is spoken whole, once');
+  // Replacing a stuck AudioContext in Piper word mode must reset playbackTail (not schedule at the old clock).
+  await page.evaluate(() => { const c = window.ctxs.at(-1); c.suspend(); c.resume = () => new Promise(() => {}); });
+  await new Promise((res) => setTimeout(res, 300));
+  const pTail = await page.evaluate(() => window.played.length);
+  await page.type('#text', 'now ');
+  await page.waitForFunction((k) => window.played.length > k, { timeout: 30000 }, pTail);
+  check(await page.evaluate(() => window.played.at(-1) === 'running' && window.starts.at(-1) < 2), 'Piper word mode resets playbackTail on a new AudioContext');
   await page.click('#clear');
   await page.click('#words');
   // If the OS kills Moonshine's worker it hangs silently: fall back after a while and rebuild the engine.

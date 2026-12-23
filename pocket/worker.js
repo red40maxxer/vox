@@ -32,15 +32,15 @@ async function hasAdapter() {
   try { return !!(await navigator.gpu?.requestAdapter()); } catch { return false; }
 }
 
-async function importOrt(gpu, ortBase) {
+async function importOrt(gpu, ortBase, threads) {
   const o = await import(new URL(gpu ? 'ort.webgpu.min.mjs' : 'ort.wasm.min.mjs', ortBase).href);
   o.env.wasm.wasmPaths = ortBase;
-  o.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
+  o.env.wasm.numThreads = threads ?? (self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1);
   o.env.logLevel = 'error';
   return o;
 }
 
-async function load({ base, voice: name, device = 'auto', ortBase }) {
+async function load({ base, voice: name, device = 'auto', ortBase, threads }) {
   let gpu = device === 'webgpu' || (device === 'auto' && await hasAdapter());
   let note = '';
   const manifestBytes = await cachedFetch(base + 'manifest.json');
@@ -52,53 +52,75 @@ async function load({ base, voice: name, device = 'auto', ortBase }) {
   // [file, approximate size]; manifest.sizes (file -> bytes) is used when present.
   // manifest.models is the set for WebGPU (q4), manifest.models_wasm the faster one for WASM (int8)
   const setFor = (gpu) => (gpu ? man.models : man.models_wasm ?? man.models);
-  const download = async (models, shared) => {
-    const files = [
-      [models.flow_lm_main, 70e6],
-      [models.flow_lm_flow, 10e6],
-      [models.mimi_decoder, 22e6],
-      ...shared,
-    ].map(([file, guess]) => ({ file, size: man.sizes?.[file] ?? guess, part: 0 }));
+  const modelEntries = (models) => [
+    [models.flow_lm_main, 70e6],
+    [models.flow_lm_flow, 10e6],
+    [models.mimi_decoder, 22e6],
+  ];
+  const makeFetcher = (entries) => {
+    const files = entries.map(([file, guess]) => ({ file, size: man.sizes?.[file] ?? guess, part: 0 }));
     const total = files.reduce((a, f) => a + f.size, 0);
     let shown = 0;
     const report = () => {
       const fraction = files.reduce((a, f) => a + f.part * f.size, 0) / total;
       if (fraction - shown >= 0.005 || (fraction === 1 && shown < 1)) postMessage({ type: 'progress', fraction: shown = fraction });
     };
-    return Promise.all(files.map(async (f) => {
+    return async (i) => {
+      const f = files[i];
       const bytes = await cachedFetch(base + f.file, (n) => { f.part = Math.max(f.part, Math.min(n / f.size, 0.99)); report(); });
       f.part = 1;
       report();
       return bytes;
-    }));
+    };
   };
-  let [mainBytes, flowBytes, decBytes, tableBytes, tokBytes, voiceBytes] = await download(setFor(gpu), [
+
+  const fetchInitial = makeFetcher([
+    ...modelEntries(setFor(gpu)),
     [man.text_embeddings.file ?? 'text_embeddings.f16', 8.2e6],
     [man.tokenizer, 0.25e6],
     [v.file, 3.1e6],
   ]);
 
-  table = new Uint16Array(tableBytes.buffer, tableBytes.byteOffset, tableBytes.byteLength / 2);
-  const tok = JSON.parse(new TextDecoder().decode(tokBytes));
-  pieces = new Map(); maxPiece = 0; let min = 0;
-  tok.model.vocab.forEach(([p, s], i) => { pieces.set(p, [i, s]); maxPiece = Math.max(maxPiece, [...p].length); min = Math.min(min, s); });
-  unkScore = min - 10;
-  const all = f16(new Uint16Array(voiceBytes.buffer, voiceBytes.byteOffset, voiceBytes.byteLength / 2));
-  let at = 0;
-  voice = man.flow_layers.map((l, i) => {
-    const n = v.offsets[i], length = 2 * n * l.heads * l.head_dim;
-    const layer = { cache: all.subarray(at, at + length), n, l };
-    at += length;
-    return layer;
-  });
+  // Parse the small shared assets first so their raw byte buffers can be GC'd before loading the ONNX graphs.
+  {
+    const tableBytes = await fetchInitial(3);
+    table = new Uint16Array(tableBytes.buffer, tableBytes.byteOffset, tableBytes.byteLength / 2);
+  }
+  {
+    const tok = JSON.parse(new TextDecoder().decode(await fetchInitial(4)));
+    pieces = new Map(); maxPiece = 0; let min = 0;
+    tok.model.vocab.forEach(([p, s], i) => { pieces.set(p, [i, s]); maxPiece = Math.max(maxPiece, [...p].length); min = Math.min(min, s); });
+    unkScore = min - 10;
+  }
+  {
+    const voiceBytes = await fetchInitial(5);
+    const all = f16(new Uint16Array(voiceBytes.buffer, voiceBytes.byteOffset, voiceBytes.byteLength / 2));
+    let at = 0;
+    voice = man.flow_layers.map((l, i) => {
+      const n = v.offsets[i], length = 2 * n * l.heads * l.head_dim;
+      const layer = { cache: all.subarray(at, at + length), n, l };
+      at += length;
+      return layer;
+    });
+  }
 
-  const create = async (provider) => {
+  // Load and instantiate one ONNX model at a time so raw model buffers are released before the next session allocates.
+  const create = async (provider, fetchModel) => {
     // keep the attention cache on the GPU: copying it out and back every step costs more than the model
     const cache = provider === 'webgpu' ? { preferredOutputLocation: Object.fromEntries(man.flow_layers.map((_, i) => [`out_cache_${i}`, 'gpu-buffer'])) } : {};
+    const wasmOpts = provider === 'wasm' ? { enableCpuMemArena: false } : {};
     const made = [];
     try {
-      // one at a time: onnxruntime-web rejects concurrent WebGPU session creation
-      for (const bytes of [mainBytes, flowBytes, decBytes]) made.push(await ort.InferenceSession.create(bytes, { executionProviders: [provider], logSeverityLevel: 3, logVerbosityLevel: 0, ...(bytes === mainBytes ? cache : {}) }));
+      for (let i = 0; i < 3; i++) {
+        const bytes = await fetchModel(i);
+        made.push(await ort.InferenceSession.create(bytes, {
+          executionProviders: [provider],
+          logSeverityLevel: 3,
+          logVerbosityLevel: 0,
+          ...wasmOpts,
+          ...(i === 0 ? cache : {}),
+        }));
+      }
     } catch (e) {
       await Promise.allSettled(made.map((s) => s.release()));
       throw e;
@@ -108,8 +130,8 @@ async function load({ base, voice: name, device = 'auto', ortBase }) {
 
   if (gpu) {
     try {
-      ort = await importOrt(true, ortBase);
-      await create('webgpu');
+      ort = await importOrt(true, ortBase, threads);
+      await create('webgpu', fetchInitial);
       // shader and kernel errors only show up on the first run, so try one frame now
       const heard = [];
       await synth(encode('Hello.'), 1, 1, () => false, (audio) => heard.push(...audio));
@@ -120,14 +142,15 @@ async function load({ base, voice: name, device = 'auto', ortBase }) {
       note = 'webgpu failed: ' + message(e);
       console.warn('Pocket TTS, ' + note);
       await Promise.allSettled([main, flow, dec].map((s) => s?.release()));
+      main = flow = dec = null;
       gpu = false;
     }
   }
   if (!gpu) {
     // fell back from WebGPU: fetch the WASM set (cached after the first time)
-    if (note && setFor(false) !== setFor(true)) [mainBytes, flowBytes, decBytes] = await download(setFor(false), []);
-    ort = await importOrt(false, ortBase);
-    await create('wasm');
+    const fetchWasm = note ? makeFetcher(modelEntries(setFor(false))) : fetchInitial;
+    ort = await importOrt(false, ortBase, threads);
+    await create('wasm', fetchWasm);
     backend = 'wasm';
   }
   postMessage({ type: 'loaded', backend, note });
@@ -264,6 +287,8 @@ async function say(item) {
   postMessage({ type: 'done', id: item.id, stats: { frames, firstMs, totalMs: Math.round(performance.now() - t0) } });
 }
 
+const isFatalError = (msg) => /out of memory|\boom\b|bad_alloc|allocation failed|memory access out of bounds|out of bounds memory|aborted\(/i.test(msg);
+
 async function pump() {
   if (busy) return;
   busy = true;
@@ -272,8 +297,9 @@ async function pump() {
       await say(current);
       failures = 0;
     } catch (e) {
-      // two failures in a row means the runtime itself is gone (out of memory, lost GPU): ask to be rebuilt
-      postMessage({ type: 'error', id: current.id, fatal: ++failures > 1, message: message(e) });
+      // OOM/WASM abort or two failures in a row means the runtime itself is gone: ask to be rebuilt
+      const msg = message(e);
+      postMessage({ type: 'error', id: current.id, fatal: isFatalError(msg) || ++failures > 1, message: msg });
     }
   }
   busy = false;
