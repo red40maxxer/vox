@@ -49,27 +49,34 @@ async function load({ base, voice: name, device = 'auto', ortBase }) {
   const v = man.voices[name];
   if (!v) throw new Error('unknown voice: ' + name);
 
-  // [file, approximate size]; manifest.sizes (file -> bytes) is used when present
-  const files = [
-    [man.models.flow_lm_main, 70e6],
-    [man.models.flow_lm_flow, 10e6],
-    [man.models.mimi_decoder, 22e6],
+  // [file, approximate size]; manifest.sizes (file -> bytes) is used when present.
+  // manifest.models is the set for WebGPU (q4), manifest.models_wasm the faster one for WASM (int8)
+  const setFor = (gpu) => (gpu ? man.models : man.models_wasm ?? man.models);
+  const download = async (models, shared) => {
+    const files = [
+      [models.flow_lm_main, 70e6],
+      [models.flow_lm_flow, 10e6],
+      [models.mimi_decoder, 22e6],
+      ...shared,
+    ].map(([file, guess]) => ({ file, size: man.sizes?.[file] ?? guess, part: 0 }));
+    const total = files.reduce((a, f) => a + f.size, 0);
+    let shown = 0;
+    const report = () => {
+      const fraction = files.reduce((a, f) => a + f.part * f.size, 0) / total;
+      if (fraction - shown >= 0.005 || (fraction === 1 && shown < 1)) postMessage({ type: 'progress', fraction: shown = fraction });
+    };
+    return Promise.all(files.map(async (f) => {
+      const bytes = await cachedFetch(base + f.file, (n) => { f.part = Math.max(f.part, Math.min(n / f.size, 0.99)); report(); });
+      f.part = 1;
+      report();
+      return bytes;
+    }));
+  };
+  let [mainBytes, flowBytes, decBytes, tableBytes, tokBytes, voiceBytes] = await download(setFor(gpu), [
     [man.text_embeddings.file ?? 'text_embeddings.f16', 8.2e6],
     [man.tokenizer, 0.25e6],
     [v.file, 3.1e6],
-  ].map(([file, guess]) => ({ file, size: man.sizes?.[file] ?? guess, part: 0 }));
-  const total = files.reduce((a, f) => a + f.size, 0);
-  let shown = 0;
-  const report = () => {
-    const fraction = files.reduce((a, f) => a + f.part * f.size, 0) / total;
-    if (fraction - shown >= 0.005 || (fraction === 1 && shown < 1)) postMessage({ type: 'progress', fraction: shown = fraction });
-  };
-  const [mainBytes, flowBytes, decBytes, tableBytes, tokBytes, voiceBytes] = await Promise.all(files.map(async (f) => {
-    const bytes = await cachedFetch(base + f.file, (n) => { f.part = Math.max(f.part, Math.min(n / f.size, 0.99)); report(); });
-    f.part = 1;
-    report();
-    return bytes;
-  }));
+  ]);
 
   table = new Uint16Array(tableBytes.buffer, tableBytes.byteOffset, tableBytes.byteLength / 2);
   const tok = JSON.parse(new TextDecoder().decode(tokBytes));
@@ -117,6 +124,8 @@ async function load({ base, voice: name, device = 'auto', ortBase }) {
     }
   }
   if (!gpu) {
+    // fell back from WebGPU: fetch the WASM set (cached after the first time)
+    if (note && setFor(false) !== setFor(true)) [mainBytes, flowBytes, decBytes] = await download(setFor(false), []);
     ort = await importOrt(false, ortBase);
     await create('wasm');
     backend = 'wasm';

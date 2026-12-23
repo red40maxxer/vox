@@ -3,6 +3,7 @@
 // Set CHROME to your Chrome/Edge executable if it is not found.
 // Set BASE=https://your-site to test a deployment instead of a local server.
 // The Pocket model comes from spike/pocket/model locally and from Hugging Face with BASE; POCKET_BASE overrides.
+// POCKET_DEVICE=webgpu tests the WebGPU path (default: wasm).
 import puppeteer from 'puppeteer-core';
 import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -17,7 +18,8 @@ const chrome = process.env.CHROME || [
 const base = process.env.BASE || 'http://localhost:8799/';
 const server = process.env.BASE ? null : serve(8799);
 const pocketBase = process.env.POCKET_BASE || (process.env.BASE ? '' : '/spike/pocket/model/');
-const isModel = (u) => /huggingface\.co|\.hf\.co|\.onnx(\?|$)|\.f16|tokenizer\.json|manifest\.json/.test(u) || (pocketBase !== '' && u.includes(pocketBase));
+// match on origin + path only: the page's own URL carries pocketBase in its query
+const isModel = (url) => { const u = url.split('?')[0]; return /huggingface\.co|\.hf\.co|\.onnx$|\.f16$|tokenizer\.json$|manifest\.json$/.test(u) || (pocketBase !== '' && u.includes(pocketBase)); };
 const profile = mkdtempSync(join(tmpdir(), 'vox-e2e-'));
 const browser = await puppeteer.launch({ executablePath: chrome, headless: 'new', userDataDir: profile, protocolTimeout: 900000 });
 const page = await browser.newPage();
@@ -66,7 +68,7 @@ async function speakWord(word) {
 }
 
 try {
-  await page.goto(base + '?debug' + (pocketBase && '&pocketBase=' + encodeURIComponent(pocketBase)));
+  await page.goto(base + '?debug' + (pocketBase && '&pocketBase=' + encodeURIComponent(pocketBase)) + (process.env.POCKET_DEVICE ? '&pocketDevice=' + process.env.POCKET_DEVICE : ''));
   check(await page.evaluate(() => crossOriginIsolated), 'page is cross-origin isolated');
   check((await $('#voice')) === 'en_US-joe-medium', 'the default voice is still Joe');
   check(await page.$eval('#voice option', (o) => o.value === 'pocket:alba'), 'Pocket is listed first');
