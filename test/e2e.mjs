@@ -105,7 +105,38 @@ try {
   await page.reload();
   await ready();
   check(/READY/.test(await $('#mode')), `reload auto-loads saved voice (${Date.now() - t} ms)`);
-  check(!requests.some((u) => /\/voices\//.test(u)), 'reload re-downloads no model files');
+  check(!requests.some((u) => /download\.moonshine\.ai|\/voices\//.test(u)), 'reload re-downloads no model files');
+
+  await page.select('#voice', 'en_GB-jenny_dioco-medium');
+  await page.click('#load');
+  await ready();
+  check(/JENNY/i.test(await $('#mode')), 'switching to a British voice works');
+  check((await speakAndHear('Could I have a cup of tea?')).state === 'running', 'British voice speaks');
+  await page.click('#words');
+  check((await speakWord('Tea ')).state === 'running', `Piper speaks a word at the space (${speakWord.ms} ms)`);
+  await page.type('#text', 'one two three four five six seven eight ');
+  await page.click('#stop');
+  let p0 = await page.evaluate(() => window.played.length);
+  await new Promise((res) => setTimeout(res, 3000));
+  check(await page.evaluate((k) => window.played.length === k, p0), 'stop drops Piper words still being synthesized');
+  await page.type('#text', 'ni');
+  await page.click('#stop');
+  p0 = await page.evaluate(() => window.played.length);
+  await page.type('#text', 'ce ');
+  await page.waitForFunction((k) => window.played.length > k, { timeout: 30000 }, p0);
+  await new Promise((res) => setTimeout(res, 1500));
+  check(await page.evaluate((k) => window.played.length === k + 1, p0), 'a Piper word finished after stop is spoken whole, once');
+  await page.click('#clear');
+  await page.click('#words');
+  // If the OS kills Moonshine's worker it hangs silently: fall back after a while and rebuild the engine.
+  const s0 = await page.evaluate(() => window.sys.length);
+  await page.evaluate(() => window.workers.forEach((w) => w.terminate()));
+  await page.type('#text', 'Engine is gone.');
+  await page.click('#speak');
+  await page.waitForFunction((k) => window.sys.length > k, { timeout: 20000 }, s0).catch(() => {});
+  check(await page.evaluate((k) => window.sys.length > k, s0), 'a dead Piper engine falls back to the built-in voice');
+  await page.waitForFunction(() => /JENNY/.test(document.getElementById('mode').textContent), { timeout: 120000 }).catch(() => {});
+  check((await speakAndHear('Back again.')).state === 'running', 'the Piper engine is rebuilt and speaks again');
 
   await page.select('#voice', 'kitten:pico:Otis');
   t = Date.now();
