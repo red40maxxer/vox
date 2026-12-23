@@ -86,9 +86,8 @@ const $ = (id) => document.getElementById(id);
 const text = $('text'), voice = $('voice');
 let tts = null, ctx = null, speakId = 0, hiddenAt = 0, moonshine = false, history = JSON.parse(localStorage.history || '[]');
 
-if (navigator.audioSession) navigator.audioSession.type = 'playback'; // iOS: still speak when the silent switch is on
+if (navigator.audioSession) navigator.audioSession.type = 'playback'; // iOS: speak in silent mode
 const show = (msg) => { $('status').textContent = msg; };
-// ?debug shows an on-screen event log, for diagnosing problems on phones without dev tools.
 const log = new URLSearchParams(location.search).has('debug')
   ? (msg) => { $('log').textContent = `${new Date().toLocaleTimeString()} ${msg}\n` + $('log').textContent; }
   : () => {};
@@ -96,7 +95,7 @@ const isGB = (id) => id.startsWith('en_GB');
 const progress = (total) => (bytes) => show(`DOWNLOADING ${(bytes / 1e6).toFixed(1)} / ~${total} MB`);
 const gunzip = async (b) => b[0] === 0x1f && b[1] === 0x8b
   ? new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer())
-  : b; // already decoded if the host sent Content-Encoding
+  : b;
 
 function renderHistory() {
   $('history').replaceChildren(...history.map((t) => {
@@ -109,9 +108,9 @@ function renderHistory() {
 }
 
 function stop() {
-  speakId++; // cancels the stall watchdog of whatever was speaking
+  speakId++;
   tts?.stop();
-  // iOS WebKit silently drops the next utterance after a needless cancel()
+  // WebKit drops the next utterance after a needless cancel()
   if (window.speechSynthesis?.speaking || window.speechSynthesis?.pending) speechSynthesis.cancel();
 }
 
@@ -127,11 +126,10 @@ function speak(t) {
 }
 
 function speakNeural(t) {
-  // iOS leaves the context suspended or interrupted after a screen lock, and resume() can then
-  // never settle, so speech silently never plays. Make a fresh context inside the tap instead.
+  // after a screen lock iOS can leave the context stuck with resume() never settling
   if (ctx?.state !== 'running') { ctx?.close().catch(() => {}); ctx = new AudioContext(); }
   ctx.resume().catch(() => {});
-  const unlock = ctx.createBufferSource(); // a silent sound inside the tap unlocks iOS audio
+  const unlock = ctx.createBufferSource(); // unlocks iOS audio inside the tap
   unlock.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
   unlock.connect(ctx.destination);
   unlock.start();
@@ -141,32 +139,29 @@ function speakNeural(t) {
     if (done || id !== speakId) return;
     done = true;
     log(why);
-    show(why.toUpperCase() + '. USED THE BUILT-IN VOICE.');
     systemSay(t);
   };
   log(`speak (neural, audio ${ctx.state})`);
   tts.audioContext(ctx).say(t).then(
     () => { done = true; log(`spoken in ${Date.now() - started} ms`); },
     (e) => fallback('neural voice error: ' + e.message));
-  // If nothing is playing after a while the engine is stuck (e.g. its worker died): fall back and rebuild it.
   setTimeout(() => {
-    if (done || id !== speakId || tts?.isTalking || hiddenAt > started) return; // timers also fire late after the page was asleep
+    if (done || id !== speakId || tts?.isTalking || hiddenAt > started) return;
     fallback('neural voice stalled');
     loadVoice(localStorage.voice);
   }, localStorage.voice.startsWith('kitten:nano') ? 15000 : 5000);
 }
 
 function systemSay(t) {
-  if (!window.speechSynthesis) return show('NO VOICE AVAILABLE YET. PRESS LOAD VOICE.');
+  if (!window.speechSynthesis) return show('NO VOICE. PRESS LOAD VOICE.');
   const u = new SpeechSynthesisUtterance(t);
   u.lang = isGB(voice.value) ? 'en-GB' : 'en-US';
-  systemSay.last = u; // keep a reference: some browsers stop speaking if the utterance is garbage-collected
-  speechSynthesis.resume(); // iOS can leave synthesis paused after the page was in the background
+  systemSay.last = u; // keep it from being garbage-collected mid-speech
+  speechSynthesis.resume();
   speechSynthesis.speak(u);
   log('speak (built-in voice)');
 }
 
-// Kitten TTS (onnxruntime-web, one thread) behind the same say/stop/close calls as Moonshine's TextToSpeech.
 async function loadKitten(id) {
   const [, model, name] = id.split(':'), seen = {};
   const { KittenTTS } = await import(KITTEN);
@@ -202,14 +197,14 @@ async function loadKitten(id) {
 
 async function loadVoice(id) {
   localStorage.voice = id;
-  // Moonshine's engine keeps ~400 MB after close(); reload to free it before loading Kitten.
+  // Moonshine keeps its memory after close()
   if (moonshine && id.startsWith('kitten:')) return location.reload();
   tts?.close();
   tts = null;
   $('mode').textContent = 'SYSTEM VOICE';
   try {
-    navigator.storage?.persist?.(); // ask the browser not to evict the cached voice
-    show('LOADING ENGINE...');
+    navigator.storage?.persist?.();
+    show('LOADING...');
     let t;
     if (id.startsWith('kitten:')) t = await loadKitten(id);
     else {
@@ -227,17 +222,16 @@ async function loadVoice(id) {
       });
       files.set('piper/onnx', await gunzip(files.get('piper/onnx')));
       t.voice('piper_' + id).assets(files);
-      show('STARTING VOICE...');
       await t.load();
     }
-    if (localStorage.voice !== id) return t.close(); // another voice was picked meanwhile
+    if (localStorage.voice !== id) return t.close();
     tts = t;
     log('voice ready: ' + id);
     $('mode').textContent = voice.querySelector(`[value="${id}"]`).textContent.split(' / ')[1] + ' READY';
     show('');
   } catch (e) {
     log('voice load failed: ' + e.message);
-    if (localStorage.voice === id) show('NEURAL VOICE FAILED: ' + e.message + '\nUSING THE PHONE\'S BUILT-IN VOICE.');
+    if (localStorage.voice === id) show('VOICE FAILED: ' + e.message);
   }
 }
 
@@ -250,7 +244,7 @@ text.onkeydown = (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('speak').click(); }
 };
 
-sessionStorage.loads = +(sessionStorage.loads || 0) + 1; // >1 after returning means the OS reloaded the tab
+sessionStorage.loads = +(sessionStorage.loads || 0) + 1;
 log(`page load #${sessionStorage.loads} (${performance.getEntriesByType('navigation')[0]?.type})`);
 document.addEventListener('visibilitychange', () => (document.hidden && (hiddenAt = Date.now()), log(`${document.visibilityState}, audio ${ctx?.state ?? 'none'}, voice ${tts ? 'neural' : 'built-in'}`)));
 addEventListener('pageshow', (e) => e.persisted && log('restored from back/forward cache'));
@@ -260,10 +254,7 @@ addEventListener('unhandledrejection', (e) => log('unhandled: ' + (e.reason?.mes
 renderHistory();
 voice.value = localStorage.voice || '';
 if (voice.value) loadVoice(voice.value);
-else {
-  voice.selectedIndex = 0;
-  show('PICK A VOICE, THEN LOAD VOICE. FIRST TIME ~43 MB.\nUNTIL THEN THE PHONE\'S BUILT-IN VOICE IS USED.');
-}
+else voice.selectedIndex = 0;
 </script>
 </body>
 </html>
