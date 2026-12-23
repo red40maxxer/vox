@@ -27,7 +27,7 @@ await page.evaluateOnNewDocument(() => {
   // Record what would be heard: neural audio buffers and system-voice utterances.
   window.played = []; window.sys = [];
   const start = AudioBufferSourceNode.prototype.start;
-  AudioBufferSourceNode.prototype.start = function (...a) { window.played.push(this.context.state); return start.apply(this, a); };
+  AudioBufferSourceNode.prototype.start = function (...a) { if (this.buffer?.length > 1) window.played.push(this.context.state); return start.apply(this, a); }; // skip the 1-sample iOS unlock sound
   speechSynthesis.speak = (u) => window.sys.push(u.text);
 });
 
@@ -90,6 +90,15 @@ try {
   await ready();
   check(/JENNY/i.test(await $('#mode')), 'switching to a British voice works');
   check((await speakAndHear('Could I have a cup of tea?')).state === 'running', 'British voice speaks');
+
+  await page.select('#voice', 'kokoro_bm_george');
+  t = Date.now();
+  await page.click('#load');
+  await ready();
+  check(/GEORGE READY/i.test(await $('#mode')), `high-quality Kokoro voice loads (${Date.now() - t} ms)`);
+  const k = await speakAndHear('Could you open the window, please?');
+  check(k.state === 'running', `Kokoro voice speaks (${k.ms} ms to first audio)`);
+  for (let i = 0; i < 3; i++) check((await speakAndHear('Again ' + i + '.')).state === 'running', 'repeat utterance ' + (i + 1) + ' plays');
 
   await page.click('#forget');
   check((await page.$$('#history button')).length === 0, 'clear history empties the list');

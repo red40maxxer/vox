@@ -55,6 +55,12 @@
       <option value="en_GB-northern_english_male-medium">UK / Northern / male</option>
       <option value="en_GB-alba-medium">Scottish / Alba / female</option>
     </optgroup>
+    <optgroup label="High quality (slower, +32 MB)">
+      <option value="kokoro_af_heart">US / Heart / female</option>
+      <option value="kokoro_am_michael">US / Michael / male</option>
+      <option value="kokoro_bf_emma">UK / Emma / female</option>
+      <option value="kokoro_bm_george">UK / George / male</option>
+    </optgroup>
   </select>
   <button id="load">Load voice</button>
   <p id="status" class="small" role="status"></p>
@@ -68,6 +74,8 @@ let tts = null, ctx = null, history = JSON.parse(localStorage.history || '[]');
 
 if (navigator.audioSession) navigator.audioSession.type = 'playback'; // iOS: still speak when the silent switch is on
 const show = (msg) => { $('status').textContent = msg; };
+const isGB = (id) => /^(en_GB|kokoro_b)/.test(id);
+const progress = (total) => (bytes) => show(`DOWNLOADING ${(bytes / 1e6).toFixed(1)} / ~${total} MB (ONCE, THEN CACHED ON THIS DEVICE)`);
 const gunzip = async (b) => b[0] === 0x1f && b[1] === 0x8b
   ? new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer())
   : b; // already decoded if the host sent Content-Encoding
@@ -84,7 +92,8 @@ function renderHistory() {
 
 function stop() {
   tts?.stop();
-  window.speechSynthesis?.cancel();
+  // iOS WebKit silently drops the next utterance after a needless cancel()
+  if (window.speechSynthesis?.speaking || window.speechSynthesis?.pending) speechSynthesis.cancel();
 }
 
 function speak(t) {
@@ -95,16 +104,24 @@ function speak(t) {
   renderHistory();
   stop();
   if (tts) {
-    ctx ??= new AudioContext(); // must be created and resumed inside the tap for iOS
-    ctx.resume();
-    tts.audioContext(ctx).say(t).catch((e) => { show('NEURAL VOICE ERROR: ' + e.message); systemSay(t); });
+    // iOS: (re)create the context inside the tap if the OS closed or interrupted it,
+    // and start a silent sound now so the audio session unlocks before synthesis finishes.
+    if (!ctx || ctx.state === 'closed' || ctx.state === 'interrupted') { ctx?.close().catch(() => {}); ctx = new AudioContext(); }
+    const unlock = ctx.createBufferSource();
+    unlock.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
+    unlock.connect(ctx.destination);
+    unlock.start();
+    ctx.resume()
+      .then(() => tts.audioContext(ctx).say(t))
+      .catch((e) => { show('NEURAL VOICE ERROR: ' + e.message); systemSay(t); });
   } else systemSay(t);
 }
 
 function systemSay(t) {
   if (!window.speechSynthesis) return show('NO VOICE AVAILABLE YET. PRESS LOAD VOICE.');
   const u = new SpeechSynthesisUtterance(t);
-  u.lang = voice.value.startsWith('en_GB') ? 'en-GB' : 'en-US';
+  u.lang = isGB(voice.value) ? 'en-GB' : 'en-US';
+  systemSay.last = u; // keep a reference: some browsers stop speaking if the utterance is garbage-collected
   speechSynthesis.speak(u);
 }
 
@@ -118,18 +135,23 @@ async function loadVoice(id) {
     navigator.storage?.persist?.(); // ask the browser not to evict the cached voice
     show('LOADING ENGINE...');
     const { TextToSpeech, AssetDownloader } = await import(LIB);
-    const dl = new AssetDownloader({ onProgress: (bytes) => show(`DOWNLOADING ${(bytes / 1e6).toFixed(1)} / ~37 MB (ONCE, THEN CACHED ON THIS DEVICE)`) });
-    const files = await dl.downloadNamedFiles({
-      'en_us/dict_filtered_heteronyms.tsv': G2P + 'dict_filtered_heteronyms.tsv',
-      'en_us/g2p-config.json': G2P + 'g2p-config.json',
-      'en_us/oov/model.ort': G2P + 'oov/model.ort',
-      'en_us/oov/onnx-config.json': G2P + 'oov/onnx-config.json',
-      'piper/onnx': `voices/${id}.ort.gz`,
-      'piper/onnx.json': `voices/${id}.onnx.json`,
-    });
-    files.set('piper/onnx', await gunzip(files.get('piper/onnx')));
+    const t = new TextToSpeech().language(isGB(id) ? 'en_gb' : 'en_us');
+    if (id.startsWith('kokoro_')) {
+      // Kokoro ships in a form the library loads itself (and caches) from Moonshine's CDN.
+      t.voice(id).onProgress((f, file, b) => progress(57)(b.loaded));
+    } else {
+      const files = await new AssetDownloader({ onProgress: progress(37) }).downloadNamedFiles({
+        'en_us/dict_filtered_heteronyms.tsv': G2P + 'dict_filtered_heteronyms.tsv',
+        'en_us/g2p-config.json': G2P + 'g2p-config.json',
+        'en_us/oov/model.ort': G2P + 'oov/model.ort',
+        'en_us/oov/onnx-config.json': G2P + 'oov/onnx-config.json',
+        'piper/onnx': `voices/${id}.ort.gz`,
+        'piper/onnx.json': `voices/${id}.onnx.json`,
+      });
+      files.set('piper/onnx', await gunzip(files.get('piper/onnx')));
+      t.voice('piper_' + id).assets(files);
+    }
     show('STARTING VOICE...');
-    const t = new TextToSpeech().language(id.startsWith('en_GB') ? 'en_gb' : 'en_us').voice('piper_' + id).assets(files);
     await t.load();
     if (localStorage.voice !== id) return t.close(); // another voice was picked meanwhile
     tts = t;
