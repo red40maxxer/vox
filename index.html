@@ -22,6 +22,7 @@
   .row { display: flex; gap: 8px; }
   #speak { flex: 1; background: #fff; color: #000; font-size: 24px; font-weight: bold; }
   #speak:active { background: #000; color: #fff; }
+  #words[aria-pressed="true"] { background: #fff; color: #000; }
   #history { list-style: none; margin: 0; padding: 0; }
   #history button { width: 100%; min-height: 48px; text-align: left; text-transform: none; letter-spacing: 0; border-width: 0 0 1px; }
   #history button::before { content: "> "; }
@@ -42,6 +43,7 @@
     <button id="speak">Speak</button>
     <button id="stop">Stop</button>
     <button id="clear">Clear</button>
+    <button id="words" aria-pressed="false">Words</button>
   </div>
 
   <h2>History</h2>
@@ -50,15 +52,6 @@
 
   <h2>Voice</h2>
   <select id="voice" aria-label="Voice">
-    <optgroup label="US English">
-      <option value="en_US-joe-medium">US / Joe / male</option>
-      <option value="en_US-hfc_female-medium">US / HFC / female</option>
-    </optgroup>
-    <optgroup label="British English">
-      <option value="en_GB-jenny_dioco-medium">UK / Jenny (Dioco) / female</option>
-      <option value="en_GB-northern_english_male-medium">UK / Northern / male</option>
-      <option value="en_GB-alba-medium">Scottish / Alba / female</option>
-    </optgroup>
     <optgroup label="Kitten pico (US, light)">
       <option value="kitten:pico:Eleanor">US / Eleanor / female</option>
       <option value="kitten:pico:Edith">US / Edith / female</option>
@@ -84,12 +77,12 @@
   <pre id="log" class="small"></pre>
 </main>
 <script type="module">
-const LIB = './vendor/moonshine-0.1.6/index.js';
 const KITTEN = './vendor/kitten-tts-web-fccee91/dist/index.js', ORT = './vendor/onnxruntime-web-1.31.1/ort.wasm.min.mjs';
-const G2P = 'https://download.moonshine.ai/tts/en_us/';
 const $ = (id) => document.getElementById(id);
 const text = $('text'), voice = $('voice');
-let tts = null, ctx = null, speakId = 0, hiddenAt = 0, moonshine = false, history = JSON.parse(localStorage.history || '[]');
+let tts = null, ctx = null, speakId = 0, hiddenAt = 0, history = JSON.parse(localStorage.history || '[]');
+let wordMode = localStorage.wordMode === '1', spoken = [], modeLabel = 'SYSTEM VOICE', ctxAt = 0;
+const WORD_GAP = 0.1; // seconds between words that queue up back to back
 
 if (navigator.audioSession) navigator.audioSession.type = 'playback'; // iOS: speak in silent mode
 const show = (msg) => { $('bar').hidden = true; $('status').textContent = msg; };
@@ -97,11 +90,11 @@ const bar = (f) => { show(''); $('bar').hidden = false; $('bar').value = Math.mi
 const log = new URLSearchParams(location.search).has('debug')
   ? (msg) => { $('log').textContent = `${new Date().toLocaleTimeString()} ${msg}\n` + $('log').textContent; }
   : () => {};
-const isGB = (id) => id.startsWith('en_GB');
-const progress = (total) => (bytes) => bar(bytes / (total * 1e6));
-const gunzip = async (b) => b[0] === 0x1f && b[1] === 0x8b
-  ? new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer())
-  : b;
+const setMode = (label = modeLabel) => {
+  modeLabel = label;
+  $('mode').textContent = label + (wordMode ? ' / WORDS' : '');
+  $('words').setAttribute('aria-pressed', wordMode);
+};
 
 function renderHistory() {
   $('history').replaceChildren(...history.map((t) => {
@@ -120,50 +113,76 @@ function stop() {
   if (window.speechSynthesis?.speaking || window.speechSynthesis?.pending) speechSynthesis.cancel();
 }
 
-function speak(t) {
-  t = t.trim();
-  if (!t) return;
+function remember(t) {
   history = [t, ...history.filter((h) => h !== t)].slice(0, 10);
   localStorage.history = JSON.stringify(history);
   renderHistory();
+}
+
+function speak(t) {
+  t = t.trim();
+  if (!t) return;
+  remember(t);
   stop();
-  if (tts) speakNeural(t);
-  else systemSay(t);
+  utter(t);
+}
+
+// queues after anything already playing; only stop() cuts it off
+const utter = (t) => (tts ? speakNeural(t) : systemSay(t));
+
+// Word mode: speak each finished word in the box once. A word is finished when whitespace or
+// punctuation follows it, or when `all` (Enter) is set. Words are matched to what was already spoken
+// by position and content, so edits, Stop mid-word and punctuation added after a space neither
+// repeat a word nor speak part of one.
+const words = (v) => (v.match(/[^\s.,!?;:]+[.,!?;:]*/g) ?? []).filter((w) => /[\p{L}\p{N}]/u.test(w));
+const key = (w) => w.toLowerCase().replace(/[.,!?;:]/g, '');
+function speakWords(all) {
+  const v = text.value, end = all ? v.length : v.length - /[^\s.,!?;:]*$/.exec(v)[0].length;
+  words(v.slice(0, end)).forEach((w, i) => {
+    if (key(w) === spoken[i]) return;
+    spoken[i] = key(w);
+    utter(w);
+  });
 }
 
 function speakNeural(t) {
-  // after a screen lock iOS can leave the context stuck with resume() never settling
-  if (ctx?.state !== 'running') { ctx?.close().catch(() => {}); ctx = new AudioContext(); }
+  // after a screen lock iOS can leave the context stuck with resume() never settling; but a new
+  // one is not running yet either, so keep it while queued words wait on it unless the page hid since
+  if (ctx?.state !== 'running' && (!tts.isTalking || hiddenAt > ctxAt)) {
+    if (tts.isTalking) stop(); // words queued before the lock are stale
+    ctx?.close().catch(() => {});
+    ctx = new AudioContext();
+    ctxAt = Date.now();
+  }
   ctx.resume().catch(() => {});
   const unlock = ctx.createBufferSource(); // unlocks iOS audio inside the tap
   unlock.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
   unlock.connect(ctx.destination);
   unlock.start();
-  const id = ++speakId, started = Date.now();
+  const id = speakId, started = Date.now(), engine = tts;
   let done = false;
   const fallback = (why) => {
     if (done || id !== speakId) return;
     done = true;
     log(why);
     systemSay(t);
-    loadVoice(localStorage.voice);
+    // rebuild a broken engine once, even when queued words all fail together; reloading
+    // over a one-word error would silently drop the words queued behind it
+    if (tts === engine && engine.broken) loadVoice(localStorage.voice);
   };
   log(`speak (neural, audio ${ctx.state})`);
   tts.audioContext(ctx).say(t).then(
     () => { done = true; log(`spoken in ${Date.now() - started} ms`); },
     (e) => fallback('neural voice error: ' + e.message));
-  // Moonshine hangs silently if its worker dies; Kitten rejects instead
-  if (!localStorage.voice.startsWith('kitten:')) setTimeout(() => {
-    if (done || id !== speakId || tts?.isTalking || hiddenAt > started) return;
-    fallback('neural voice stalled');
-  }, 10000);
 }
 
 function systemSay(t) {
   if (!window.speechSynthesis) return show('NO VOICE. PRESS LOAD VOICE.');
   const u = new SpeechSynthesisUtterance(t);
-  u.lang = isGB(voice.value) ? 'en-GB' : 'en-US';
-  systemSay.last = u; // keep it from being garbage-collected mid-speech
+  u.lang = 'en-US';
+  // keep queued utterances from being garbage-collected before they are spoken
+  (systemSay.keep ??= new Set()).add(u);
+  u.onend = u.onerror = () => systemSay.keep.delete(u);
   speechSynthesis.resume();
   speechSynthesis.speak(u);
   log('speak (built-in voice)');
@@ -174,29 +193,32 @@ async function loadKitten(id) {
   const { KittenTTS } = await import(KITTEN);
   const k = await KittenTTS.load({ model, weights: 'int4', ortUrl: ORT, voicePack: `voices/kitten-${model}-${name.toLowerCase()}.npz`, onProgress: (p) => {
     seen[p.url] = p.loaded;
-    progress(model === 'pico' ? 8 : 13)(Object.values(seen).reduce((a, b) => a + b, 0));
+    bar(Object.values(seen).reduce((a, b) => a + b, 0) / ((model === 'pico' ? 8 : 13) * 1e6));
   } });
-  const playing = new Set();
-  let ctx, abort;
+  const playing = new Set(), aborts = new Set();
+  let ctx, at = 0; // playhead shared by every say(), so queued words play in turn
   return {
     get isTalking() { return playing.size > 0; },
-    audioContext(c) { ctx = c; return this; },
-    stop() { abort?.abort(); playing.forEach((s) => s.stop()); playing.clear(); },
+    get broken() { return k.closedError != null; },
+    audioContext(c) { if (c !== ctx) at = 0; ctx = c; return this; },
+    stop() { aborts.forEach((a) => a.abort()); aborts.clear(); playing.forEach((s) => s.stop()); playing.clear(); at = 0; },
     async say(t) {
-      abort = new AbortController();
-      let at = 0;
-      for await (const c of k.stream(t, { voice: name, signal: abort.signal })) {
-        const buf = ctx.createBuffer(1, c.audio.length, c.sampleRate);
-        buf.copyToChannel(c.audio, 0);
-        const src = ctx.createBufferSource();
-        src.buffer = buf;
-        src.connect(ctx.destination);
-        at = Math.max(at + (c.index ? 0.15 : 0), ctx.currentTime);
-        src.start(at);
-        at += buf.duration;
-        playing.add(src);
-        src.onended = () => playing.delete(src);
-      }
+      const abort = new AbortController();
+      aborts.add(abort);
+      try {
+        for await (const c of k.stream(t, { voice: name, signal: abort.signal })) {
+          const buf = ctx.createBuffer(1, c.audio.length, c.sampleRate);
+          buf.copyToChannel(c.audio, 0);
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          src.connect(ctx.destination);
+          at = Math.max(at + (c.index ? 0.15 : WORD_GAP), ctx.currentTime);
+          src.start(at);
+          at += buf.duration;
+          playing.add(src);
+          src.onended = () => playing.delete(src);
+        }
+      } finally { aborts.delete(abort); }
     },
     close() { this.stop(); k.dispose(); },
   };
@@ -204,37 +226,17 @@ async function loadKitten(id) {
 
 async function loadVoice(id) {
   localStorage.voice = id;
-  // Moonshine keeps its memory after close()
-  if (moonshine && id.startsWith('kitten:')) return location.reload();
   tts?.close();
   tts = null;
-  $('mode').textContent = 'SYSTEM VOICE';
+  setMode('SYSTEM VOICE');
   try {
     navigator.storage?.persist?.();
     bar(0);
-    let t;
-    if (id.startsWith('kitten:')) t = await loadKitten(id);
-    else {
-      if (!crossOriginIsolated) throw new Error('page is not cross-origin isolated (COOP/COEP headers missing)');
-      moonshine = true;
-      const { TextToSpeech, AssetDownloader } = await import(LIB);
-      t = new TextToSpeech().language(isGB(id) ? 'en_gb' : 'en_us');
-      const files = await new AssetDownloader({ onProgress: progress(37) }).downloadNamedFiles({
-        'en_us/dict_filtered_heteronyms.tsv': G2P + 'dict_filtered_heteronyms.tsv',
-        'en_us/g2p-config.json': G2P + 'g2p-config.json',
-        'en_us/oov/model.ort': G2P + 'oov/model.ort',
-        'en_us/oov/onnx-config.json': G2P + 'oov/onnx-config.json',
-        'piper/onnx': `voices/${id}.ort.gz`,
-        'piper/onnx.json': `voices/${id}.onnx.json`,
-      });
-      files.set('piper/onnx', await gunzip(files.get('piper/onnx')));
-      t.voice('piper_' + id).assets(files);
-      await t.load();
-    }
+    const t = await loadKitten(id);
     if (localStorage.voice !== id) return t.close();
     tts = t;
     log('voice ready: ' + id);
-    $('mode').textContent = voice.querySelector(`[value="${id}"]`).textContent.split(' / ')[1] + ' READY';
+    setMode(voice.querySelector(`[value="${id}"]`).textContent.split(' / ')[1] + ' READY');
     show('');
   } catch (e) {
     log('voice load failed: ' + e.message);
@@ -242,9 +244,22 @@ async function loadVoice(id) {
   }
 }
 
-$('speak').onclick = () => { speak(text.value); text.value = ''; text.focus(); };
-$('stop').onclick = stop;
-$('clear').onclick = () => { text.value = ''; text.focus(); };
+$('speak').onclick = () => {
+  if (wordMode) { speakWords(true); if (text.value.trim()) remember(text.value.trim()); }
+  else speak(text.value);
+  text.value = ''; spoken = []; text.focus();
+};
+$('stop').onclick = () => { stop(); spoken = words(text.value).map(key); };
+$('clear').onclick = () => { text.value = ''; spoken = []; text.focus(); };
+$('words').onclick = () => {
+  wordMode = !wordMode;
+  localStorage.wordMode = wordMode ? '1' : '';
+  setMode();
+  text.focus();
+};
+// read words from the value, not keydown: phone keyboards send "Unidentified" keys and autocorrect at the space
+text.oninput = (e) => wordMode && !e.isComposing && speakWords(false);
+text.addEventListener('compositionend', () => wordMode && speakWords(false));
 $('forget').onclick = () => { history = []; localStorage.removeItem('history'); renderHistory(); };
 $('load').onclick = () => loadVoice(voice.value);
 text.onkeydown = (e) => {
@@ -259,6 +274,7 @@ addEventListener('error', (e) => log('error: ' + e.message));
 addEventListener('unhandledrejection', (e) => log('unhandled: ' + (e.reason?.message ?? e.reason)));
 
 renderHistory();
+setMode();
 voice.value = localStorage.voice || '';
 if (voice.value) loadVoice(voice.value);
 else voice.selectedIndex = 0;

@@ -1,6 +1,6 @@
 # VOX
 
-Type, press Enter, and your phone speaks it. Neural voices run in the browser: Piper voices via [Moonshine Voice](https://github.com/moonshine-ai/moonshine), and KittenML's Kitten TTS 2 via [kitten-tts-web](https://github.com/red40maxxer/kitten-tts-web). Personal, non-commercial use.
+Type, press Enter, and your phone speaks it, or turn on Words to speak each word as you finish it. KittenML's Kitten TTS 2 runs in the browser via [kitten-tts-web](https://github.com/red40maxxer/kitten-tts-web). Personal, non-commercial use.
 
 ## Deploy
 
@@ -12,15 +12,6 @@ Static site, no build step: `npx vercel`. Keep the COOP/COEP headers in `vercel.
 npm i --no-save puppeteer-core
 node test/e2e.mjs          # BASE=https://your-site to test a deployment
 ```
-
-## Add a Piper voice
-
-```
-pip install onnxruntime==1.23.2
-python scripts/add-voice.py en_US-kristin-medium
-```
-
-Then add an `<option>` to `index.html`.
 
 ## Update Kitten
 

@@ -48,6 +48,15 @@ async function speakAndHear(text) {
   return { ms: Date.now() - t, state: await page.evaluate(() => window.played.at(-1)) };
 }
 
+async function speakWord(word) {
+  const n = await page.evaluate(() => window.played.length);
+  const t = Date.now();
+  await page.type('#text', word);
+  await page.waitForFunction((k) => window.played.length > k, { timeout: 30000 }, n);
+  speakWord.ms = Date.now() - t;
+  return { state: await page.evaluate(() => window.played.at(-1)) };
+}
+
 try {
   await page.goto(base);
   check(await page.evaluate(() => crossOriginIsolated), 'page is cross-origin isolated');
@@ -56,6 +65,15 @@ try {
   check((await page.evaluate(() => window.sys))[0] === 'Hello', 'Enter speaks with system voice before a neural voice is loaded');
   check((await $('#text')) === '', 'text clears after speaking');
 
+  check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'button row fits a phone screen');
+  await page.click('#words');
+  await page.type('#text', 'hi there, fri');
+  check((await page.evaluate(() => window.sys)).slice(1).join('|') === 'hi|there,', 'word mode speaks each finished word with the system voice');
+  await page.keyboard.press('Enter');
+  check((await page.evaluate(() => window.sys)).at(-1) === 'fri', 'Enter in word mode speaks the unfinished word');
+  check((await page.$eval('#history button', (b) => b.textContent)) === 'hi there, fri', 'word mode saves the whole sentence to history');
+  await page.click('#words');
+
   let t = Date.now();
   await page.click('#load');
   await ready();
@@ -63,7 +81,7 @@ try {
   const r = await speakAndHear('I need some water, please.');
   check(r.state === 'running', `neural speech plays (${r.ms} ms to first audio)`);
 
-  check((await page.$$('#history button')).length === 2, 'history keeps both phrases');
+  check((await page.$$('#history button')).length === 3, 'history keeps every phrase');
   const n = await page.evaluate(() => window.played.length);
   await page.click('#history button');
   await page.waitForFunction((k) => window.played.length > k, { timeout: 10000 }, n);
@@ -87,22 +105,7 @@ try {
   await page.reload();
   await ready();
   check(/READY/.test(await $('#mode')), `reload auto-loads saved voice (${Date.now() - t} ms)`);
-  check(!requests.some((u) => /download\.moonshine\.ai|\/voices\//.test(u)), 'reload re-downloads no model files');
-
-  await page.select('#voice', 'en_GB-jenny_dioco-medium');
-  await page.click('#load');
-  await ready();
-  check(/JENNY/i.test(await $('#mode')), 'switching to a British voice works');
-  check((await speakAndHear('Could I have a cup of tea?')).state === 'running', 'British voice speaks');
-  // If the OS kills Moonshine's worker it hangs silently: fall back after a while and rebuild the engine.
-  const s0 = await page.evaluate(() => window.sys.length);
-  await page.evaluate(() => window.workers.forEach((w) => w.terminate()));
-  await page.type('#text', 'Engine is gone.');
-  await page.click('#speak');
-  await page.waitForFunction((k) => window.sys.length > k, { timeout: 20000 }, s0).catch(() => {});
-  check(await page.evaluate((k) => window.sys.length > k, s0), 'a dead Piper engine falls back to the built-in voice');
-  await page.waitForFunction(() => /JENNY/.test(document.getElementById('mode').textContent), { timeout: 120000 }).catch(() => {});
-  check((await speakAndHear('Back again.')).state === 'running', 'the Piper engine is rebuilt and speaks again');
+  check(!requests.some((u) => /\/voices\//.test(u)), 'reload re-downloads no model files');
 
   await page.select('#voice', 'kitten:pico:Otis');
   t = Date.now();
@@ -112,6 +115,38 @@ try {
   const k = await speakAndHear('Could you open the window, please?');
   check(k.state === 'running', `Kitten pico voice speaks (${k.ms} ms to first audio)`);
   for (let i = 0; i < 3; i++) check((await speakAndHear('Again ' + i + '.')).state === 'running', 'repeat utterance ' + (i + 1) + ' plays');
+
+  await page.click('#words');
+  check(/WORDS/.test(await $('#mode')), 'word mode shows in the header');
+  check(await page.$eval('#words', (b) => b.getAttribute('aria-pressed')) === 'true', 'word button shows pressed');
+  check((await speakWord('Water ')).state === 'running', `Kitten pico speaks a word at the space (${speakWord.ms} ms)`);
+  let w = await page.evaluate(() => window.played.length);
+  await page.type('#text', 'please now');
+  await page.waitForFunction((k) => window.played.length > k, { timeout: 30000 }, w);
+  await new Promise((res) => setTimeout(res, 2000));
+  check(await page.evaluate((k) => window.played.length === k + 1, w), 'an unfinished word waits');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction((k) => window.played.length > k + 1, { timeout: 30000 }, w);
+  check((await $('#text')) === '', 'Enter in word mode speaks the last word and clears the box');
+  await page.type('#text', 'one two three four five six seven eight ');
+  await page.click('#stop');
+  w = await page.evaluate(() => window.played.length);
+  await new Promise((res) => setTimeout(res, 3000));
+  check(await page.evaluate((k) => window.played.length === k, w), 'stop cancels queued words');
+  await page.type('#text', 'ni');
+  await page.click('#stop');
+  w = await page.evaluate(() => window.played.length);
+  await page.type('#text', 'ce ');
+  await page.waitForFunction((k) => window.played.length > k, { timeout: 30000 }, w);
+  await new Promise((res) => setTimeout(res, 1500));
+  check(await page.evaluate((k) => window.played.length === k + 1, w), 'a word finished after stop is spoken whole, once');
+  await page.click('#clear');
+  await page.click('#words');
+  w = await page.evaluate(() => window.played.length);
+  await page.type('#text', 'hello there ');
+  await new Promise((res) => setTimeout(res, 2000));
+  check(await page.evaluate((k) => window.played.length === k, w), 'normal mode waits for Enter');
+  await page.click('#clear');
 
   // After an iOS screen lock the audio context can be left suspended with a resume() that never settles.
   await page.evaluate(() => { const c = window.ctxs.at(-1); c.suspend(); c.resume = () => new Promise(() => {}); });
@@ -131,6 +166,10 @@ try {
   await ready();
   check(/GRACE READY/i.test(await $('#mode')), 'Kitten nano voice loads ' + await $('#status'));
   check((await speakAndHear('Thank you, that helps.')).state === 'running', 'Kitten nano voice speaks');
+  await page.click('#words');
+  check((await speakWord('Water ')).state === 'running', `Kitten nano speaks a word at the space (${speakWord.ms} ms)`);
+  await page.click('#clear');
+  await page.click('#words');
 
   await page.click('#forget');
   check((await page.$$('#history button')).length === 0, 'clear history empties the list');
