@@ -84,6 +84,8 @@
   <pre id="log" class="small"></pre>
 </main>
 <script type="module">
+import { createAudioManager } from './lib/audio.js';
+
 const LIB = './vendor/moonshine-0.1.6/index.js';
 const KITTEN = './vendor/kitten-tts-web-fccee91/dist/index.js', ORT = './vendor/onnxruntime-web-1.31.1/ort.wasm.min.mjs';
 const G2P = 'https://download.moonshine.ai/tts/en_us/';
@@ -101,17 +103,16 @@ const $ = (id) => document.getElementById(id);
 const text = $('text'), voice = $('voice');
 const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const isOOM = (e) => /out of memory|\boom\b|bad_alloc|allocation failed|memory access out of bounds|out of bounds memory|webassembly\.memory|could not allocate|cannot allocate|aborted\(/i.test(String(e?.message ?? e));
-let tts = null, ctx = null, speakId = 0, loadGen = 0, hiddenAt = 0, moonshine = false, oomFailed = false, history = JSON.parse(localStorage.history || '[]');
-let wordMode = localStorage.wordMode === '1', spoken = [], modeLabel = 'SYSTEM VOICE', ctxAt = 0, progressAt = 0;
+let tts = null, speakId = 0, loadGen = 0, moonshine = false, oomFailed = false, history = JSON.parse(localStorage.history || '[]');
+let wordMode = localStorage.wordMode === '1', spoken = [], modeLabel = 'SYSTEM VOICE', progressAt = 0;
 const WORD_GAP = 0.1; // seconds between words that queue up back to back
 
-const setAudioSession = () => { if (navigator.audioSession) try { navigator.audioSession.type = 'playback'; } catch {} };
-setAudioSession(); // iOS: speak in silent mode
 const show = (msg) => { $('bar').hidden = true; $('status').textContent = msg; };
 const bar = (f) => { show(''); $('bar').hidden = false; $('bar').value = Math.min(f, 0.99); };
 const log = new URLSearchParams(location.search).has('debug')
   ? (msg) => { $('log').textContent = `${new Date().toLocaleTimeString()} ${msg}\n` + $('log').textContent; }
   : () => {};
+const audio = createAudioManager({ isIOS, isBusy: () => !!tts?.isTalking, onBeforeReplace: () => stop(), onLog: log });
 const isGB = (id) => id.startsWith('en_GB');
 // Moonshine hangs silently at 10 s; Kitten/Pocket/Soprano can take longer on phones, so give them a wider watchdog
 const stallMs = () => (/^(kitten|pocket|soprano):/.test(localStorage.voice) ? 25000 : 10000);
@@ -174,34 +175,6 @@ function speakWords(all) {
   });
 }
 
-// Prepare/unlock AudioContext synchronously inside a user tap. Replaces a broken/stale context
-// without racing old.close() against new AudioContext() on iOS WebKit's CoreAudio session.
-function ensureAudio(allowReplace = true) {
-  setAudioSession();
-  const stale = ctx && ctx.state !== 'running' && (!tts?.isTalking || hiddenAt > ctxAt || Date.now() - ctxAt > 1000);
-  if (!ctx || ctx.state === 'closed' || (allowReplace && stale)) {
-    if (tts?.isTalking) stop(); // words queued on a dead/pre-lock context are stale
-    const old = ctx;
-    ctx = new AudioContext();
-    ctxAt = Date.now();
-    if (old && old.state !== 'closed') {
-      let closed = false;
-      const finishClose = () => { if (!closed) { closed = true; old.close().catch(() => {}); } };
-      ctx.resume().then(finishClose, finishClose);
-      setTimeout(finishClose, 500);
-    }
-  }
-  const wasRunning = ctx.state === 'running';
-  ctx.resume().catch(() => {});
-  if (!wasRunning) {
-    const unlock = ctx.createBufferSource(); // unlocks iOS audio inside the tap
-    unlock.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
-    unlock.connect(ctx.destination);
-    unlock.start();
-  }
-  return ctx;
-}
-
 function reloadCleanly(afterSpeech) {
   const go = () => location.reload();
   if (!afterSpeech || (!window.speechSynthesis?.speaking && !window.speechSynthesis?.pending)) return go();
@@ -211,7 +184,7 @@ function reloadCleanly(afterSpeech) {
 }
 
 function speakNeural(t) {
-  ensureAudio(true);
+  const ctx = audio.acquire(true);
   const id = speakId, started = Date.now(), engine = tts;
   let done = false;
   const fallback = (why) => {
@@ -228,11 +201,11 @@ function speakNeural(t) {
   (wordMode && tts.sayWord ? tts.sayWord(t) : tts.say(t)).then(
     () => { done = true; log(`spoken in ${Date.now() - started} ms`); },
     (e) => fallback('neural voice error: ' + e.message)).finally(() => { progressAt = Date.now(); });
-  // Catch silently dead/frozen workers (Moonshine hangs at 10 s; Kitten/Pocket get a wider 25 s window).
+  // Catch silently dead/frozen workers (Moonshine hangs at 10 s; Kitten/Pocket/Soprano get a wider 25 s window).
   // A word queued behind others keeps waiting while earlier words or chunks still make progress.
   const limit = stallMs();
   const watch = () => setTimeout(() => {
-    if (done || id !== speakId || hiddenAt > started) return;
+    if (done || id !== speakId || audio.backgroundedAt > started) return;
     const last = Math.max(progressAt, tts?.lastActivity ?? 0);
     if (tts?.isTalking || Date.now() - last < limit) return watch();
     fallback('neural voice stalled');
@@ -381,11 +354,11 @@ $('words').onclick = () => {
   wordMode = !wordMode;
   localStorage.wordMode = wordMode ? '1' : '';
   setMode();
-  if (wordMode && tts) ensureAudio(true);
+  if (wordMode && tts) audio.acquire(true);
   text.focus();
 };
 // In word mode, input/compositionend are not trusted iOS audio gestures; unlock on tapping the box.
-text.addEventListener('pointerdown', () => { if (wordMode && tts && ctx?.state !== 'running') ensureAudio(true); });
+text.addEventListener('pointerdown', () => { if (wordMode && tts) audio.acquire(true); });
 // read words from the value, not keydown: phone keyboards send "Unidentified" keys and autocorrect at the space
 text.oninput = (e) => wordMode && !e.isComposing && speakWords(false);
 text.addEventListener('compositionend', () => wordMode && speakWords(false));
@@ -397,26 +370,6 @@ text.onkeydown = (e) => {
 
 sessionStorage.loads = +(sessionStorage.loads || 0) + 1;
 log(`page load #${sessionStorage.loads} (${performance.getEntriesByType('navigation')[0]?.type})`);
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) {
-    hiddenAt = Date.now();
-  } else if (ctx && ctx.state !== 'closed') {
-    // On iOS WebKit, returning from background can leave AudioContext stuck in interrupted/suspended
-    // or claiming "running" with a frozen clock. Cleanly close a broken context now (idle), before
-    // the next tap creates a fresh one, to avoid the close()/new AudioContext() teardown race.
-    const checkCtx = ctx, t0 = ctx.currentTime;
-    if (checkCtx.state !== 'running') checkCtx.resume().catch(() => {});
-    setTimeout(() => {
-      if (ctx !== checkCtx || checkCtx.state === 'closed' || tts?.isTalking) return;
-      if (checkCtx.state !== 'running' || checkCtx.currentTime === t0) {
-        log(`resetting stale audio (${checkCtx.state}, t=${t0.toFixed(2)})`);
-        ctx = null;
-        checkCtx.close().catch(() => {});
-      }
-    }, 300);
-  }
-  log(`${document.visibilityState}, audio ${ctx?.state ?? 'none'}, voice ${tts ? 'neural' : 'built-in'}`);
-});
 addEventListener('pageshow', (e) => e.persisted && log('restored from back/forward cache'));
 addEventListener('error', (e) => log('error: ' + e.message));
 addEventListener('unhandledrejection', (e) => log('unhandled: ' + (e.reason?.message ?? e.reason)));

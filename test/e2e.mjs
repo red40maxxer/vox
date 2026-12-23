@@ -203,6 +203,16 @@ try {
   // After an iOS screen lock the audio context can be left suspended with a resume() that never settles.
   await page.evaluate(() => { const c = window.ctxs.at(-1); c.suspend(); c.resume = () => new Promise(() => {}); });
   check((await speakAndHear('After the lock.')).state === 'running', 'speaks after the audio was suspended by a screen lock');
+  // On Firefox iOS (WKWebView), switching apps can drop the hardware route while AudioContext still reports "running".
+  const beforeBg = await page.evaluate(() => {
+    const prev = window.ctxs.length;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+    return prev;
+  });
+  check((await speakAndHear('After switching apps.')).state === 'running' && (await page.evaluate(() => window.ctxs.length)) > beforeBg, 'recreates AudioContext after backgrounding even when state stayed running');
   // A crashed Kitten worker: fall back to the built-in voice and rebuild the engine.
   let s = await page.evaluate(() => window.sys.length);
   await page.evaluate(() => window.workers.at(-1).dispatchEvent(new ErrorEvent('error', { message: 'crashed' })));
