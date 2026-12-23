@@ -99,7 +99,7 @@ const qs = new URLSearchParams(location.search), POCKET_DEVICE = qs.get('pocketD
 const POCKET_MODEL = qs.get('pocketBase') || 'https://huggingface.co/0utsideness/pocket-tts-onnx-q4/resolve/5f9bca01d7bb66f0b88f62854b30c694cd8f9410/';
 const $ = (id) => document.getElementById(id);
 const text = $('text'), voice = $('voice');
-let tts = null, ctx = null, speakId = 0, hiddenAt = 0, moonshine = false, history = JSON.parse(localStorage.history || '[]');
+let tts = null, ctx = null, speakId = 0, loadGen = 0, hiddenAt = 0, moonshine = false, history = JSON.parse(localStorage.history || '[]');
 let wordMode = localStorage.wordMode === '1', spoken = [], modeLabel = 'SYSTEM VOICE', ctxAt = 0, progressAt = 0;
 const WORD_GAP = 0.1; // seconds between words that queue up back to back
 
@@ -261,6 +261,7 @@ async function loadKitten(id) {
 
 async function loadVoice(id) {
   localStorage.voice = id;
+  const gen = ++loadGen; // a newer load, even of the same voice, wins
   // Moonshine keeps its memory after close()
   if (moonshine && /^(kitten|pocket):/.test(id)) return location.reload();
   tts?.close();
@@ -300,14 +301,14 @@ async function loadVoice(id) {
         if (g === gen) await t.playChunk(r);
       };
     }
-    if (localStorage.voice !== id) return t.close();
+    if (gen !== loadGen) return t.close();
     tts = t;
     log('voice ready: ' + id + (t.backend ? ` (${t.backend})` : ''));
     setMode(voice.querySelector(`[value="${id}"]`).textContent.split(' / ')[1] + ' READY');
     show('');
   } catch (e) {
     log('voice load failed: ' + e.message);
-    if (localStorage.voice === id) show('VOICE FAILED: ' + e.message);
+    if (gen === loadGen) show('VOICE FAILED: ' + e.message);
   }
 }
 
