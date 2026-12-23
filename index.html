@@ -196,10 +196,16 @@ function speakNeural(t) {
     // over a one-word error would silently drop the words queued behind it
     if (tts === engine && engine.broken !== false) loadVoice(localStorage.voice, { afterSpeech: true });
   };
-  log(`speak (neural, audio ${ctx.state})`);
+  log(`speak (neural, audio ${ctx.state}, t=${ctx.currentTime.toFixed(2)})`);
   tts.audioContext(ctx);
   (wordMode && tts.sayWord ? tts.sayWord(t) : tts.say(t)).then(
-    () => { done = true; log(`spoken in ${Date.now() - started} ms`); },
+    () => {
+      done = true;
+      audio.notifyActivity();
+      const tEnd = ctx.currentTime;
+      log(`spoken in ${Date.now() - started} ms (${ctx.state}, t=${tEnd.toFixed(2)}, talking=${tts?.isTalking})`);
+      setTimeout(() => { if (audio.current === ctx) log(`+500ms: ${ctx.state}, t=${ctx.currentTime.toFixed(2)}, talking=${tts?.isTalking}`); }, 500);
+    },
     (e) => fallback('neural voice error: ' + e.message)).finally(() => { progressAt = Date.now(); });
   // Catch silently dead/frozen workers (Moonshine hangs at 10 s; Kitten/Pocket/Soprano get a wider 25 s window).
   // A word queued behind others keeps waiting while earlier words or chunks still make progress.
