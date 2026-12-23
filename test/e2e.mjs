@@ -18,8 +18,9 @@ const chrome = process.env.CHROME || [
 const base = process.env.BASE || 'http://localhost:8799/';
 const server = process.env.BASE ? null : serve(8799);
 const pocketBase = process.env.POCKET_BASE || (process.env.BASE ? '' : '/spike/pocket/model/');
-// match on origin + path only: the page's own URL carries pocketBase in its query
-const isModel = (url) => { const u = url.split('?')[0]; return /huggingface\.co|\.hf\.co|\.onnx$|\.f16$|tokenizer\.json$|manifest\.json$/.test(u) || (pocketBase !== '' && u.includes(pocketBase)); };
+const sopranoBase = process.env.SOPRANO_BASE || '';
+// match on origin + path only: the page's own URL carries pocketBase/sopranoBase in its query
+const isModel = (url) => { const u = url.split('?')[0]; return /huggingface\.co|\.hf\.co|\.onnx$|\.f16$|tokenizer\.json$|manifest\.json$/.test(u) || (pocketBase !== '' && u.includes(pocketBase)) || (sopranoBase !== '' && u.includes(sopranoBase)); };
 const profile = mkdtempSync(join(tmpdir(), 'vox-e2e-'));
 const browser = await puppeteer.launch({ executablePath: chrome, headless: 'new', userDataDir: profile, protocolTimeout: 900000 });
 const page = await browser.newPage();
@@ -68,10 +69,11 @@ async function speakWord(word) {
 }
 
 try {
-  await page.goto(base + '?debug' + (pocketBase && '&pocketBase=' + encodeURIComponent(pocketBase)) + (process.env.POCKET_DEVICE ? '&pocketDevice=' + process.env.POCKET_DEVICE : ''));
+  await page.goto(base + '?debug' + (pocketBase && '&pocketBase=' + encodeURIComponent(pocketBase)) + (process.env.POCKET_DEVICE ? '&pocketDevice=' + process.env.POCKET_DEVICE : '') + (sopranoBase && '&sopranoBase=' + encodeURIComponent(sopranoBase)) + (process.env.SOPRANO_DEVICE ? '&sopranoDevice=' + process.env.SOPRANO_DEVICE : ''));
   check(await page.evaluate(() => crossOriginIsolated), 'page is cross-origin isolated');
   check((await $('#voice')) === 'en_US-joe-medium', 'the default voice is still Joe');
   check(await page.$eval('#voice option', (o) => o.value === 'pocket:alba'), 'Pocket is listed first');
+  check((await page.$$('#voice optgroup[label*="nano"] option')).length === 2, 'Kitten nano is slimmed down to 2 voices');
   await page.type('#text', 'Hello');
   await page.keyboard.press('Enter');
   check((await page.evaluate(() => window.sys))[0] === 'Hello', 'Enter speaks with system voice before a neural voice is loaded');
@@ -221,6 +223,71 @@ try {
   await page.click('#clear');
   await page.click('#words');
 
+  // Soprano: 32 kHz neural voice downloaded from Hugging Face (cached on reload).
+  const counts = () => page.evaluate(() => ({ said: window.said.length, done: window.done, played: window.played.length }));
+  const finished = (k) => page.waitForFunction((d) => window.done > d, { timeout: 60000 }, k.done);
+  const saidSince = (k) => page.evaluate((i) => window.said.slice(i).join('|'), k.said);
+
+  requests.length = 0;
+  await page.select('#voice', 'soprano:default');
+  t = Date.now();
+  await page.click('#load');
+  await ready(900000);
+  check(/SOPRANO READY/i.test(await $('#mode')), `Soprano voice loads (${Date.now() - t} ms) ` + await $('#status'));
+  console.log('     ' + ((await $('#log')).match(/voice ready: soprano:.*/)?.[0] ?? 'no backend logged'));
+  check(requests.some(isModel), 'the first Soprano load is seen fetching model files');
+  const sp = await speakAndHear('Could you open the window, please?');
+  check(sp.state === 'running', `Soprano voice speaks (${sp.ms} ms to first audio)`);
+  for (let i = 0; i < 3; i++) check((await speakAndHear('Again ' + i + '.')).state === 'running', 'Soprano repeat utterance ' + (i + 1) + ' plays');
+
+  await page.click('#stop');
+  await page.click('#words');
+  check((await speakWord('Water ')).state === 'running', `Soprano speaks a word at the space (${speakWord.ms} ms)`);
+  await new Promise((res) => setTimeout(res, 2000));
+  let c = await counts();
+  await page.type('#text', 'please now');
+  await finished(c);
+  await new Promise((res) => setTimeout(res, 2000));
+  check((await saidSince(c)) === 'please', 'Soprano: an unfinished word waits: ' + await saidSince(c));
+  await page.keyboard.press('Enter');
+  await page.waitForFunction((d) => window.done > d + 1, { timeout: 60000 }, c.done);
+  check((await saidSince(c)) === 'please|now' && (await $('#text')) === '', 'Soprano: Enter speaks the last word and clears the box');
+  await page.type('#text', 'one two three four five six seven eight ');
+  await page.click('#stop');
+  c = await counts();
+  await new Promise((res) => setTimeout(res, 3000));
+  check(await page.evaluate((k) => window.played.length === k, c.played), 'Soprano: stop cancels queued words');
+  await page.type('#text', 'ni');
+  await page.click('#stop');
+  c = await counts();
+  await page.type('#text', 'ce ');
+  await finished(c);
+  await new Promise((res) => setTimeout(res, 2000));
+  let after = await counts();
+  check((await saidSince(c)) === 'nice' && after.done === c.done + 1 && after.played > c.played, 'Soprano: a word finished after stop is spoken whole, once');
+  await page.click('#clear');
+  await page.click('#words');
+
+  await page.evaluate(() => { const c = window.ctxs.at(-1); c.suspend(); c.resume = () => new Promise(() => {}); });
+  check((await speakAndHear('After the lock.')).state === 'running', 'Soprano speaks after the audio was suspended by a screen lock');
+  s = await page.evaluate(() => window.sys.length);
+  await page.evaluate(() => window.workers.at(-1).dispatchEvent(new ErrorEvent('error', { message: 'crashed' })));
+  await page.type('#text', 'Engine crashed.');
+  await page.click('#speak');
+  await page.waitForFunction((k) => window.sys.length > k, { timeout: 20000 }, s).catch(() => {});
+  check(await page.evaluate((k) => window.sys.length > k, s), 'a crashed Soprano engine falls back to the built-in voice');
+  await page.waitForFunction(() => /SOPRANO READY/i.test(document.getElementById('mode').textContent), { timeout: 300000 }).catch(() => {});
+  check((await speakAndHear('Back again.')).state === 'running', 'the Soprano engine is rebuilt and speaks again');
+
+  requests.length = 0;
+  t = Date.now();
+  await page.reload();
+  await ready();
+  check(/SOPRANO READY/i.test(await $('#mode')), `reload auto-loads Soprano (${Date.now() - t} ms) ` + await $('#status'));
+  check((await speakAndHear('From the cache.')).state === 'running', 'Soprano speaks after a reload');
+  const sopranoFetched = requests.filter(isModel);
+  check(sopranoFetched.length === 0, 'reload fetches no Soprano model files ' + sopranoFetched.join(' '));
+
   // Pocket: the big one, last, so the other sections run without its download behind them.
   requests.length = 0;
   await page.select('#voice', 'pocket:alba');
@@ -238,11 +305,8 @@ try {
   await page.click('#words');
   check((await speakWord('Water ')).state === 'running', `Pocket speaks a word at the space (${speakWord.ms} ms)`);
   // Pocket streams many buffers per word, so count the words sent and finished instead
-  const counts = () => page.evaluate(() => ({ said: window.said.length, done: window.done, played: window.played.length }));
-  const finished = (k) => page.waitForFunction((d) => window.done > d, { timeout: 60000 }, k.done);
-  const saidSince = (k) => page.evaluate((i) => window.said.slice(i).join('|'), k.said);
   await new Promise((res) => setTimeout(res, 3000));
-  let c = await counts();
+  c = await counts();
   await page.type('#text', 'please now');
   await finished(c);
   await new Promise((res) => setTimeout(res, 2000));
@@ -261,7 +325,7 @@ try {
   await page.type('#text', 'ce ');
   await finished(c);
   await new Promise((res) => setTimeout(res, 3000));
-  const after = await counts();
+  after = await counts();
   check((await saidSince(c)) === 'nice' && after.done === c.done + 1 && after.played > c.played, 'Pocket: a word finished after stop is spoken whole, once');
   await page.click('#clear');
   await page.click('#words');
@@ -288,6 +352,10 @@ try {
 
   await page.click('#forget');
   check((await page.$$('#history button')).length === 0, 'clear history empties the list');
+  // A removed voice in localStorage must fall back cleanly to the default voice without failing.
+  await page.evaluate(() => { localStorage.voice = 'kitten:nano:Serena'; });
+  await page.reload();
+  check((await $('#voice')) === 'en_US-joe-medium' && (await $('#mode')) === 'SYSTEM VOICE' && (await $('#status')) === '', 'a removed saved voice falls back cleanly to Joe');
   check(errors.length === 0, 'no console errors ' + errors.join(' | '));
 } finally {
   await browser.close();

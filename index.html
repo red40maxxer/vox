@@ -55,6 +55,9 @@
     <optgroup label="Pocket (US, best quality, slowest)">
       <option value="pocket:alba">US / Alba / male</option>
     </optgroup>
+    <optgroup label="Soprano (US, 32 kHz, fast)">
+      <option value="soprano:default">US / Soprano / female</option>
+    </optgroup>
     <optgroup label="US English">
       <option value="en_US-joe-medium">US / Joe / male</option>
       <option value="en_US-hfc_female-medium">US / HFC / female</option>
@@ -72,15 +75,7 @@
     </optgroup>
     <optgroup label="Kitten nano (US, slower)">
       <option value="kitten:nano:Grace">US / Grace / female</option>
-      <option value="kitten:nano:Serena">US / Serena / female</option>
-      <option value="kitten:nano:Martha">US / Martha / female</option>
-      <option value="kitten:nano:Iris">US / Iris / female</option>
-      <option value="kitten:nano:Eleanor">US / Eleanor (nano) / female</option>
-      <option value="kitten:nano:Edith">US / Edith (nano) / female</option>
-      <option value="kitten:nano:Danny">US / Danny / male</option>
-      <option value="kitten:nano:Vincent">US / Vincent / male</option>
       <option value="kitten:nano:Max">US / Max / male</option>
-      <option value="kitten:nano:Otis">US / Otis (nano) / male</option>
     </optgroup>
   </select>
   <button id="load">Load voice</button>
@@ -93,11 +88,15 @@ const LIB = './vendor/moonshine-0.1.6/index.js';
 const KITTEN = './vendor/kitten-tts-web-fccee91/dist/index.js', ORT = './vendor/onnxruntime-web-1.31.1/ort.wasm.min.mjs';
 const G2P = 'https://download.moonshine.ai/tts/en_us/';
 const POCKET = './pocket/pocket.js';
+const SOPRANO = './soprano/soprano.js';
 // int8 on WASM is the fastest Pocket path measured (WebGPU pays per-step overhead); ?pocketDevice=webgpu
 // tries WebGPU with the smaller q4 set. The repo holds both sets; the worker picks one per backend
 const qs = new URLSearchParams(location.search), POCKET_DEVICE = qs.get('pocketDevice') === 'webgpu' ? 'webgpu' : 'wasm';
 const POCKET_THREADS = qs.has('pocketThreads') ? Number(qs.get('pocketThreads')) || undefined : undefined;
 const POCKET_MODEL = qs.get('pocketBase') || 'https://huggingface.co/0utsideness/pocket-tts-onnx-q4/resolve/5f9bca01d7bb66f0b88f62854b30c694cd8f9410/';
+const SOPRANO_DEVICE = qs.get('sopranoDevice') === 'webgpu' ? 'webgpu' : 'wasm';
+const SOPRANO_THREADS = qs.has('sopranoThreads') ? Number(qs.get('sopranoThreads')) || undefined : undefined;
+const SOPRANO_MODEL = qs.get('sopranoBase') || 'https://huggingface.co/KevinAHM/soprano-1.1-onnx/resolve/ad2dfcc6948048555906085b7efd159c169dbded/';
 const $ = (id) => document.getElementById(id);
 const text = $('text'), voice = $('voice');
 const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -114,8 +113,8 @@ const log = new URLSearchParams(location.search).has('debug')
   ? (msg) => { $('log').textContent = `${new Date().toLocaleTimeString()} ${msg}\n` + $('log').textContent; }
   : () => {};
 const isGB = (id) => id.startsWith('en_GB');
-// Moonshine hangs silently at 10 s; Kitten/Pocket can take longer on phones, so give them a wider watchdog
-const stallMs = () => (/^(kitten|pocket):/.test(localStorage.voice) ? 25000 : 10000);
+// Moonshine hangs silently at 10 s; Kitten/Pocket/Soprano can take longer on phones, so give them a wider watchdog
+const stallMs = () => (/^(kitten|pocket|soprano):/.test(localStorage.voice) ? 25000 : 10000);
 const progress = (total) => (bytes) => bar(bytes / (total * 1e6));
 const gunzip = async (b) => b[0] === 0x1f && b[1] === 0x8b
   ? new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer())
@@ -297,7 +296,7 @@ async function loadVoice(id, { afterSpeech = false } = {}) {
   // After an OOM the WebContent process's WASM/virtual memory stays fragmented until reloaded;
   // Moonshine also keeps its main-thread WASM memory after close().
   if (oomFailed) { sessionStorage.removeItem('oomReloadAt'); return reloadCleanly(afterSpeech); }
-  if (moonshine && (isIOS || /^(kitten|pocket):/.test(id))) return reloadCleanly(afterSpeech);
+  if (moonshine && (isIOS || /^(kitten|pocket|soprano):/.test(id))) return reloadCleanly(afterSpeech);
   const hadEngine = !!tts;
   tts?.close();
   tts = null;
@@ -313,6 +312,9 @@ async function loadVoice(id, { afterSpeech = false } = {}) {
     else if (id.startsWith('pocket:')) {
       const { loadPocket } = await import(POCKET);
       t = await loadPocket({ base: POCKET_MODEL, voice: id.split(':')[1], device: POCKET_DEVICE, threads: POCKET_THREADS, onProgress: bar });
+    } else if (id.startsWith('soprano:')) {
+      const { loadSoprano } = await import(SOPRANO);
+      t = await loadSoprano({ base: SOPRANO_MODEL, device: SOPRANO_DEVICE, threads: SOPRANO_THREADS, onProgress: bar });
     } else {
       if (!crossOriginIsolated) throw new Error('page is not cross-origin isolated (COOP/COEP headers missing)');
       moonshine = true;
@@ -348,7 +350,7 @@ async function loadVoice(id, { afterSpeech = false } = {}) {
     oomFailed = false;
     sessionStorage.removeItem('oomReloadAt');
     log('voice ready: ' + id + (t.backend ? ` (${t.backend})` : ''));
-    setMode(voice.querySelector(`[value="${id}"]`).textContent.split(' / ')[1] + ' READY');
+    setMode((voice.querySelector(`[value="${id}"]`)?.textContent.split(' / ')[1] ?? id) + ' READY');
     show('');
   } catch (e) {
     log('voice load failed: ' + e.message);
@@ -423,7 +425,10 @@ renderHistory();
 setMode();
 voice.value = localStorage.voice || '';
 if (voice.value) loadVoice(voice.value);
-else voice.value = voice.querySelector('option:not([value^="pocket:"])').value; // Pocket is too big to be the default
+else {
+  localStorage.removeItem('voice');
+  voice.value = voice.querySelector('option:not([value^="pocket:"]):not([value^="soprano:"])').value; // Pocket/Soprano are too big to be the default
+}
 </script>
 </body>
 </html>
