@@ -93,7 +93,10 @@ const LIB = './vendor/moonshine-0.1.6/index.js';
 const KITTEN = './vendor/kitten-tts-web-fccee91/dist/index.js', ORT = './vendor/onnxruntime-web-1.31.1/ort.wasm.min.mjs';
 const G2P = 'https://download.moonshine.ai/tts/en_us/';
 const POCKET = './pocket/pocket.js';
-const POCKET_MODEL = new URLSearchParams(location.search).get('pocketBase') || 'https://huggingface.co/0utsideness/pocket-tts-onnx-q4/resolve/PENDING_SHA/';
+// int8 on WASM is the fastest Pocket path measured (WebGPU pays per-step overhead); ?pocketDevice=webgpu
+// tries WebGPU with the smaller q4 set. The repo holds both sets; the worker picks one per backend
+const qs = new URLSearchParams(location.search), POCKET_DEVICE = qs.get('pocketDevice') === 'webgpu' ? 'webgpu' : 'wasm';
+const POCKET_MODEL = qs.get('pocketBase') || 'https://huggingface.co/0utsideness/pocket-tts-onnx-q4/resolve/5f9bca01d7bb66f0b88f62854b30c694cd8f9410/';
 const $ = (id) => document.getElementById(id);
 const text = $('text'), voice = $('voice');
 let tts = null, ctx = null, speakId = 0, hiddenAt = 0, moonshine = false, history = JSON.parse(localStorage.history || '[]');
@@ -270,7 +273,7 @@ async function loadVoice(id) {
     if (id.startsWith('kitten:')) t = await loadKitten(id);
     else if (id.startsWith('pocket:')) {
       const { loadPocket } = await import(POCKET);
-      t = await loadPocket({ base: POCKET_MODEL, voice: id.split(':')[1], onProgress: bar });
+      t = await loadPocket({ base: POCKET_MODEL, voice: id.split(':')[1], device: POCKET_DEVICE, onProgress: bar });
     } else {
       if (!crossOriginIsolated) throw new Error('page is not cross-origin isolated (COOP/COEP headers missing)');
       moonshine = true;
