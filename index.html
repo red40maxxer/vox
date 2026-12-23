@@ -23,7 +23,8 @@
   #speak { flex: 1; background: #fff; color: #000; font-size: 24px; font-weight: bold; }
   #speak:active { background: #000; color: #fff; }
   #words[aria-pressed="true"] { background: #fff; color: #000; }
-  #history { list-style: none; margin: 0; padding: 0; max-height: 35vh; max-height: 35dvh; overflow-y: auto; overscroll-behavior: contain; scrollbar-color: #fff #000; scrollbar-width: thin; }
+  #history { list-style: none; margin: 0; padding: 0; }
+  #history, #log { max-height: 35vh; max-height: 35dvh; overflow-y: auto; overscroll-behavior: contain; scrollbar-color: #fff #000; scrollbar-width: thin; }
   #history button { width: 100%; min-height: 48px; padding: 10px 14px 10px calc(14px + 2ch); text-indent: -2ch; text-align: left; text-transform: none; letter-spacing: 0; border-width: 0 0 1px; }
   #history button::before { content: "> "; }
   #status, #log { margin: 0; white-space: pre-wrap; }
