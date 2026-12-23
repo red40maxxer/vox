@@ -94,6 +94,15 @@ try {
   await ready();
   check(/JENNY/i.test(await $('#mode')), 'switching to a British voice works');
   check((await speakAndHear('Could I have a cup of tea?')).state === 'running', 'British voice speaks');
+  // If the OS kills Moonshine's worker it hangs silently: fall back after a while and rebuild the engine.
+  const s0 = await page.evaluate(() => window.sys.length);
+  await page.evaluate(() => window.workers.forEach((w) => w.terminate()));
+  await page.type('#text', 'Engine is gone.');
+  await page.click('#speak');
+  await page.waitForFunction((k) => window.sys.length > k, { timeout: 20000 }, s0).catch(() => {});
+  check(await page.evaluate((k) => window.sys.length > k, s0), 'a dead Piper engine falls back to the built-in voice');
+  await page.waitForFunction(() => /JENNY/.test(document.getElementById('mode').textContent), { timeout: 120000 }).catch(() => {});
+  check((await speakAndHear('Back again.')).state === 'running', 'the Piper engine is rebuilt and speaks again');
 
   await page.select('#voice', 'kitten:pico:Otis');
   t = Date.now();
@@ -107,15 +116,15 @@ try {
   // After an iOS screen lock the audio context can be left suspended with a resume() that never settles.
   await page.evaluate(() => { const c = window.ctxs.at(-1); c.suspend(); c.resume = () => new Promise(() => {}); });
   check((await speakAndHear('After the lock.')).state === 'running', 'speaks after the audio was suspended by a screen lock');
-  // If the OS kills the engine's worker, fall back to the built-in voice and rebuild the engine.
-  const s = await page.evaluate(() => window.sys.length);
-  await page.evaluate(() => window.workers.forEach((w) => w.terminate()));
-  await page.type('#text', 'Engine is gone.');
+  // A crashed Kitten worker: fall back to the built-in voice and rebuild the engine.
+  let s = await page.evaluate(() => window.sys.length);
+  await page.evaluate(() => window.workers.at(-1).dispatchEvent(new ErrorEvent('error', { message: 'crashed' })));
+  await page.type('#text', 'Engine crashed.');
   await page.click('#speak');
   await page.waitForFunction((k) => window.sys.length > k, { timeout: 20000 }, s).catch(() => {});
-  check(await page.evaluate((k) => window.sys.length > k, s), 'a dead engine falls back to the built-in voice');
-  await page.waitForFunction(() => /READY/.test(document.getElementById('mode').textContent), { timeout: 120000 }).catch(() => {});
-  check((await speakAndHear('Back again.')).state === 'running', 'the engine is rebuilt and speaks again');
+  check(await page.evaluate((k) => window.sys.length > k, s), 'a crashed Kitten engine falls back to the built-in voice');
+  await page.waitForFunction(() => /OTIS READY/.test(document.getElementById('mode').textContent), { timeout: 120000 }).catch(() => {});
+  check((await speakAndHear('Back again.')).state === 'running', 'the Kitten engine is rebuilt and speaks again');
 
   await page.select('#voice', 'kitten:nano:Grace');
   await page.click('#load');

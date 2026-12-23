@@ -26,6 +26,10 @@
   #history button { width: 100%; min-height: 48px; text-align: left; text-transform: none; letter-spacing: 0; border-width: 0 0 1px; }
   #history button::before { content: "> "; }
   #status, #log { margin: 0; white-space: pre-wrap; }
+  progress { -webkit-appearance: none; appearance: none; width: 100%; height: 20px; border: 2px solid #fff; background: #000; }
+  progress::-webkit-progress-bar { background: #000; }
+  progress::-webkit-progress-value { background: #fff; }
+  progress::-moz-progress-bar { background: #fff; }
   .small { font-size: 14px; }
 </style>
 </head>
@@ -75,25 +79,21 @@
     </optgroup>
   </select>
   <button id="load">Load voice</button>
+  <progress id="bar" max="1" value="0" aria-label="Loading voice" hidden></progress>
   <p id="status" class="small" role="status"></p>
   <pre id="log" class="small"></pre>
 </main>
 <script type="module">
 const LIB = './vendor/moonshine-0.1.6/index.js';
-const KITTEN = './vendor/kitten-tts-web-cf88c79/dist/index.js', ORT = './vendor/onnxruntime-web-1.31.1/ort.wasm.min.mjs';
+const KITTEN = './vendor/kitten-tts-web-fccee91/dist/index.js', ORT = './vendor/onnxruntime-web-1.31.1/ort.wasm.min.mjs';
 const G2P = 'https://download.moonshine.ai/tts/en_us/';
 const $ = (id) => document.getElementById(id);
 const text = $('text'), voice = $('voice');
 let tts = null, ctx = null, speakId = 0, hiddenAt = 0, moonshine = false, history = JSON.parse(localStorage.history || '[]');
 
 if (navigator.audioSession) navigator.audioSession.type = 'playback'; // iOS: speak in silent mode
-const show = (msg) => { bar.pct = null; $('status').textContent = msg; };
-function bar(f) {
-  const pct = Math.max(0, Math.min(99, Math.floor(f * 100))), n = Math.round(pct * 0.24);
-  if (bar.pct === pct) return;
-  bar.pct = pct;
-  $('status').innerHTML = `<span aria-hidden="true">[${'█'.repeat(n)}${'░'.repeat(24 - n)}]</span> ${pct}%`;
-}
+const show = (msg) => { $('bar').hidden = true; $('status').textContent = msg; };
+const bar = (f) => { show(''); $('bar').hidden = false; $('bar').value = Math.min(f, 0.99); };
 const log = new URLSearchParams(location.search).has('debug')
   ? (msg) => { $('log').textContent = `${new Date().toLocaleTimeString()} ${msg}\n` + $('log').textContent; }
   : () => {};
@@ -146,16 +146,17 @@ function speakNeural(t) {
     done = true;
     log(why);
     systemSay(t);
+    loadVoice(localStorage.voice);
   };
   log(`speak (neural, audio ${ctx.state})`);
   tts.audioContext(ctx).say(t).then(
     () => { done = true; log(`spoken in ${Date.now() - started} ms`); },
     (e) => fallback('neural voice error: ' + e.message));
-  setTimeout(() => {
+  // Moonshine hangs silently if its worker dies; Kitten rejects instead
+  if (!localStorage.voice.startsWith('kitten:')) setTimeout(() => {
     if (done || id !== speakId || tts?.isTalking || hiddenAt > started) return;
     fallback('neural voice stalled');
-    loadVoice(localStorage.voice);
-  }, localStorage.voice.startsWith('kitten:nano') ? 15000 : 5000);
+  }, 10000);
 }
 
 function systemSay(t) {
