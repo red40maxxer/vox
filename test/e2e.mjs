@@ -2,6 +2,7 @@
 // Usage: npm i --no-save puppeteer-core && node test/e2e.mjs
 // Set CHROME to your Chrome/Edge executable if it is not found.
 // Set BASE=https://your-site to test a deployment instead of a local server.
+// The Pocket model comes from spike/pocket/model locally and from Hugging Face with BASE; POCKET_BASE overrides.
 import puppeteer from 'puppeteer-core';
 import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -15,8 +16,10 @@ const chrome = process.env.CHROME || [
 ].find(existsSync);
 const base = process.env.BASE || 'http://localhost:8799/';
 const server = process.env.BASE ? null : serve(8799);
+const pocketBase = process.env.POCKET_BASE || (process.env.BASE ? '' : '/spike/pocket/model/');
+const isModel = (u) => /huggingface\.co|\.hf\.co|\.onnx(\?|$)|\.f16|tokenizer\.json|manifest\.json/.test(u) || (pocketBase !== '' && u.includes(pocketBase));
 const profile = mkdtempSync(join(tmpdir(), 'vox-e2e-'));
-const browser = await puppeteer.launch({ executablePath: chrome, headless: 'new', userDataDir: profile });
+const browser = await puppeteer.launch({ executablePath: chrome, headless: 'new', userDataDir: profile, protocolTimeout: 900000 });
 const page = await browser.newPage();
 await page.emulate({ viewport: { width: 390, height: 844, isMobile: true, hasTouch: true }, userAgent: 'Mozilla/5.0 (Linux; Android 14) Mobile' });
 const errors = [], requests = [];
@@ -28,8 +31,13 @@ await page.evaluateOnNewDocument(() => {
   window.played = []; window.sys = []; window.ctxs = []; window.workers = [];
   const AC = window.AudioContext;
   window.AudioContext = class extends AC { constructor(...a) { super(...a); window.ctxs.push(this); } };
+  // said: texts sent to the Pocket worker; done: how many it finished generating
+  window.said = []; window.done = 0;
   const W = window.Worker;
-  window.Worker = class extends W { constructor(u, o) { super(u, o); window.workers.push(this); } };
+  window.Worker = class extends W {
+    constructor(u, o) { super(u, o); window.workers.push(this); this.addEventListener('message', (e) => e.data?.type === 'done' && window.done++); }
+    postMessage(m, ...a) { if (m?.type === 'say') window.said.push(m.text); super.postMessage(m, ...a); }
+  };
   const start = AudioBufferSourceNode.prototype.start;
   AudioBufferSourceNode.prototype.start = function (...a) { if (this.buffer?.length > 1) window.played.push(this.context.state); return start.apply(this, a); }; // skip the 1-sample iOS unlock sound
   speechSynthesis.speak = (u) => window.sys.push(u.text);
@@ -38,13 +46,13 @@ await page.evaluateOnNewDocument(() => {
 let failed = 0;
 const check = (cond, msg) => { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (!cond) failed++; };
 const $ = (sel) => page.$eval(sel, (e) => e.value ?? e.textContent);
-const ready = () => page.waitForFunction(() => /READY/.test(document.getElementById('mode').textContent) || /FAILED/.test(document.getElementById('status').textContent), { timeout: 300000 });
+const ready = (timeout = 300000) => page.waitForFunction(() => /READY/.test(document.getElementById('mode').textContent) || /FAILED/.test(document.getElementById('status').textContent), { timeout });
 async function speakAndHear(text) {
   const n = await page.evaluate(() => window.played.length);
   await page.type('#text', text);
   const t = Date.now();
   await page.click('#speak');
-  await page.waitForFunction((k) => window.played.length > k, { timeout: 30000 }, n);
+  await page.waitForFunction((k) => window.played.length > k, { timeout: 60000 }, n);
   return { ms: Date.now() - t, state: await page.evaluate(() => window.played.at(-1)) };
 }
 
@@ -58,8 +66,10 @@ async function speakWord(word) {
 }
 
 try {
-  await page.goto(base);
+  await page.goto(base + '?debug' + (pocketBase && '&pocketBase=' + encodeURIComponent(pocketBase)));
   check(await page.evaluate(() => crossOriginIsolated), 'page is cross-origin isolated');
+  check((await $('#voice')) === 'en_US-joe-medium', 'the default voice is still Joe');
+  check(await page.$eval('#voice option', (o) => o.value === 'pocket:alba'), 'Pocket is listed first');
   await page.type('#text', 'Hello');
   await page.keyboard.press('Enter');
   check((await page.evaluate(() => window.sys))[0] === 'Hello', 'Enter speaks with system voice before a neural voice is loaded');
@@ -135,7 +145,7 @@ try {
   await page.click('#speak');
   await page.waitForFunction((k) => window.sys.length > k, { timeout: 20000 }, s0).catch(() => {});
   check(await page.evaluate((k) => window.sys.length > k, s0), 'a dead Piper engine falls back to the built-in voice');
-  await page.waitForFunction(() => /JENNY/.test(document.getElementById('mode').textContent), { timeout: 120000 }).catch(() => {});
+  await page.waitForFunction(() => /JENNY/i.test(document.getElementById('mode').textContent), { timeout: 120000 }).catch(() => {});
   check((await speakAndHear('Back again.')).state === 'running', 'the Piper engine is rebuilt and speaks again');
 
   await page.select('#voice', 'kitten:pico:Otis');
@@ -189,7 +199,7 @@ try {
   await page.click('#speak');
   await page.waitForFunction((k) => window.sys.length > k, { timeout: 20000 }, s).catch(() => {});
   check(await page.evaluate((k) => window.sys.length > k, s), 'a crashed Kitten engine falls back to the built-in voice');
-  await page.waitForFunction(() => /OTIS READY/.test(document.getElementById('mode').textContent), { timeout: 120000 }).catch(() => {});
+  await page.waitForFunction(() => /OTIS READY/i.test(document.getElementById('mode').textContent), { timeout: 120000 }).catch(() => {});
   check((await speakAndHear('Back again.')).state === 'running', 'the Kitten engine is rebuilt and speaks again');
 
   await page.select('#voice', 'kitten:nano:Grace');
@@ -201,6 +211,71 @@ try {
   check((await speakWord('Water ')).state === 'running', `Kitten nano speaks a word at the space (${speakWord.ms} ms)`);
   await page.click('#clear');
   await page.click('#words');
+
+  // Pocket: the big one, last, so the other sections run without its download behind them.
+  requests.length = 0;
+  await page.select('#voice', 'pocket:alba');
+  t = Date.now();
+  await page.click('#load');
+  await ready(900000);
+  check(/ALBA READY/i.test(await $('#mode')), `Pocket voice loads (${Date.now() - t} ms) ` + await $('#status'));
+  console.log('     ' + ((await $('#log')).match(/voice ready: pocket:.*/)?.[0] ?? 'no backend logged'));
+  check(requests.some(isModel), 'the first Pocket load is seen fetching model files');
+  const q = await speakAndHear('Could you open the window, please?');
+  check(q.state === 'running', `Pocket voice speaks (${q.ms} ms to first audio)`);
+  for (let i = 0; i < 3; i++) check((await speakAndHear('Again ' + i + '.')).state === 'running', 'Pocket repeat utterance ' + (i + 1) + ' plays');
+
+  await page.click('#stop');
+  await page.click('#words');
+  check((await speakWord('Water ')).state === 'running', `Pocket speaks a word at the space (${speakWord.ms} ms)`);
+  // Pocket streams many buffers per word, so count the words sent and finished instead
+  const counts = () => page.evaluate(() => ({ said: window.said.length, done: window.done, played: window.played.length }));
+  const finished = (k) => page.waitForFunction((d) => window.done > d, { timeout: 60000 }, k.done);
+  const saidSince = (k) => page.evaluate((i) => window.said.slice(i).join('|'), k.said);
+  await new Promise((res) => setTimeout(res, 3000));
+  let c = await counts();
+  await page.type('#text', 'please now');
+  await finished(c);
+  await new Promise((res) => setTimeout(res, 2000));
+  check((await saidSince(c)) === 'please', 'Pocket: an unfinished word waits: ' + await saidSince(c));
+  await page.keyboard.press('Enter');
+  await page.waitForFunction((d) => window.done > d + 1, { timeout: 60000 }, c.done);
+  check((await saidSince(c)) === 'please|now' && (await $('#text')) === '', 'Pocket: Enter speaks the last word and clears the box');
+  await page.type('#text', 'one two three four five six seven eight ');
+  await page.click('#stop');
+  c = await counts();
+  await new Promise((res) => setTimeout(res, 3000));
+  check(await page.evaluate((k) => window.played.length === k, c.played), 'Pocket: stop cancels queued words');
+  await page.type('#text', 'ni');
+  await page.click('#stop');
+  c = await counts();
+  await page.type('#text', 'ce ');
+  await finished(c);
+  await new Promise((res) => setTimeout(res, 3000));
+  const after = await counts();
+  check((await saidSince(c)) === 'nice' && after.done === c.done + 1 && after.played > c.played, 'Pocket: a word finished after stop is spoken whole, once');
+  await page.click('#clear');
+  await page.click('#words');
+
+  await page.evaluate(() => { const c = window.ctxs.at(-1); c.suspend(); c.resume = () => new Promise(() => {}); });
+  check((await speakAndHear('After the lock.')).state === 'running', 'Pocket speaks after the audio was suspended by a screen lock');
+  s = await page.evaluate(() => window.sys.length);
+  await page.evaluate(() => window.workers.at(-1).dispatchEvent(new ErrorEvent('error', { message: 'crashed' })));
+  await page.type('#text', 'Engine crashed.');
+  await page.click('#speak');
+  await page.waitForFunction((k) => window.sys.length > k, { timeout: 20000 }, s).catch(() => {});
+  check(await page.evaluate((k) => window.sys.length > k, s), 'a crashed Pocket engine falls back to the built-in voice');
+  await page.waitForFunction(() => /ALBA READY/i.test(document.getElementById('mode').textContent), { timeout: 300000 }).catch(() => {});
+  check((await speakAndHear('Back again.')).state === 'running', 'the Pocket engine is rebuilt and speaks again');
+
+  requests.length = 0;
+  t = Date.now();
+  await page.reload();
+  await ready();
+  check(/ALBA READY/i.test(await $('#mode')), `reload auto-loads Pocket (${Date.now() - t} ms) ` + await $('#status'));
+  check((await speakAndHear('From the cache.')).state === 'running', 'Pocket speaks after a reload');
+  const fetched = requests.filter(isModel);
+  check(fetched.length === 0, 'reload fetches no Pocket model files ' + fetched.join(' '));
 
   await page.click('#forget');
   check((await page.$$('#history button')).length === 0, 'clear history empties the list');
