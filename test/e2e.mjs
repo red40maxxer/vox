@@ -25,7 +25,11 @@ page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
 page.on('request', (r) => requests.push(r.url()));
 await page.evaluateOnNewDocument(() => {
   // Record what would be heard: neural audio buffers and system-voice utterances.
-  window.played = []; window.sys = [];
+  window.played = []; window.sys = []; window.ctxs = []; window.workers = [];
+  const AC = window.AudioContext;
+  window.AudioContext = class extends AC { constructor(...a) { super(...a); window.ctxs.push(this); } };
+  const W = window.Worker;
+  window.Worker = class extends W { constructor(u, o) { super(u, o); window.workers.push(this); } };
   const start = AudioBufferSourceNode.prototype.start;
   AudioBufferSourceNode.prototype.start = function (...a) { if (this.buffer?.length > 1) window.played.push(this.context.state); return start.apply(this, a); }; // skip the 1-sample iOS unlock sound
   speechSynthesis.speak = (u) => window.sys.push(u.text);
@@ -91,14 +95,33 @@ try {
   check(/JENNY/i.test(await $('#mode')), 'switching to a British voice works');
   check((await speakAndHear('Could I have a cup of tea?')).state === 'running', 'British voice speaks');
 
-  await page.select('#voice', 'kokoro_bm_george');
+  await page.select('#voice', 'kitten:pico:Otis');
   t = Date.now();
   await page.click('#load');
   await ready();
-  check(/GEORGE READY/i.test(await $('#mode')), `high-quality Kokoro voice loads (${Date.now() - t} ms)`);
+  check(/OTIS READY/i.test(await $('#mode')), `Kitten pico voice loads (${Date.now() - t} ms) ` + await $('#status'));
   const k = await speakAndHear('Could you open the window, please?');
-  check(k.state === 'running', `Kokoro voice speaks (${k.ms} ms to first audio)`);
+  check(k.state === 'running', `Kitten pico voice speaks (${k.ms} ms to first audio)`);
   for (let i = 0; i < 3; i++) check((await speakAndHear('Again ' + i + '.')).state === 'running', 'repeat utterance ' + (i + 1) + ' plays');
+
+  // After an iOS screen lock the audio context can be left suspended with a resume() that never settles.
+  await page.evaluate(() => { const c = window.ctxs.at(-1); c.suspend(); c.resume = () => new Promise(() => {}); });
+  check((await speakAndHear('After the lock.')).state === 'running', 'speaks after the audio was suspended by a screen lock');
+  // If the OS kills the engine's worker, fall back to the built-in voice and rebuild the engine.
+  const s = await page.evaluate(() => window.sys.length);
+  await page.evaluate(() => window.workers.forEach((w) => w.terminate()));
+  await page.type('#text', 'Engine is gone.');
+  await page.click('#speak');
+  await page.waitForFunction((k) => window.sys.length > k, { timeout: 20000 }, s).catch(() => {});
+  check(await page.evaluate((k) => window.sys.length > k, s), 'a dead engine falls back to the built-in voice');
+  await page.waitForFunction(() => /READY/.test(document.getElementById('mode').textContent), { timeout: 120000 }).catch(() => {});
+  check((await speakAndHear('Back again.')).state === 'running', 'the engine is rebuilt and speaks again');
+
+  await page.select('#voice', 'kitten:nano:Grace');
+  await page.click('#load');
+  await ready();
+  check(/GRACE READY/i.test(await $('#mode')), 'Kitten nano voice loads ' + await $('#status'));
+  check((await speakAndHear('Thank you, that helps.')).state === 'running', 'Kitten nano voice speaks');
 
   await page.click('#forget');
   check((await page.$$('#history button')).length === 0, 'clear history empties the list');

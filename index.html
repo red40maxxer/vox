@@ -25,7 +25,7 @@
   #history { list-style: none; margin: 0; padding: 0; }
   #history button { width: 100%; min-height: 48px; text-align: left; text-transform: none; letter-spacing: 0; border-width: 0 0 1px; }
   #history button::before { content: "> "; }
-  #status { margin: 0; white-space: pre-wrap; }
+  #status, #log { margin: 0; white-space: pre-wrap; }
   .small { font-size: 14px; }
 </style>
 </head>
@@ -55,26 +55,44 @@
       <option value="en_GB-northern_english_male-medium">UK / Northern / male</option>
       <option value="en_GB-alba-medium">Scottish / Alba / female</option>
     </optgroup>
-    <optgroup label="High quality (slower, +32 MB)">
-      <option value="kokoro_af_heart">US / Heart / female</option>
-      <option value="kokoro_am_michael">US / Michael / male</option>
-      <option value="kokoro_bf_emma">UK / Emma / female</option>
-      <option value="kokoro_bm_george">UK / George / male</option>
+    <optgroup label="Kitten pico (US, light)">
+      <option value="kitten:pico:Eleanor">US / Eleanor / female</option>
+      <option value="kitten:pico:Edith">US / Edith / female</option>
+      <option value="kitten:pico:Otis">US / Otis / male</option>
+      <option value="kitten:pico:Frank">US / Frank / male</option>
+    </optgroup>
+    <optgroup label="Kitten nano (US, slower)">
+      <option value="kitten:nano:Grace">US / Grace / female</option>
+      <option value="kitten:nano:Serena">US / Serena / female</option>
+      <option value="kitten:nano:Martha">US / Martha / female</option>
+      <option value="kitten:nano:Iris">US / Iris / female</option>
+      <option value="kitten:nano:Eleanor">US / Eleanor (nano) / female</option>
+      <option value="kitten:nano:Edith">US / Edith (nano) / female</option>
+      <option value="kitten:nano:Danny">US / Danny / male</option>
+      <option value="kitten:nano:Vincent">US / Vincent / male</option>
+      <option value="kitten:nano:Max">US / Max / male</option>
+      <option value="kitten:nano:Otis">US / Otis (nano) / male</option>
     </optgroup>
   </select>
   <button id="load">Load voice</button>
   <p id="status" class="small" role="status"></p>
+  <pre id="log" class="small"></pre>
 </main>
 <script type="module">
 const LIB = './vendor/moonshine-0.1.6/index.js';
+const KITTEN = './vendor/kitten-tts-web-cf88c79/dist/index.js', ORT = './vendor/onnxruntime-web-1.31.1/ort.wasm.min.mjs';
 const G2P = 'https://download.moonshine.ai/tts/en_us/';
 const $ = (id) => document.getElementById(id);
 const text = $('text'), voice = $('voice');
-let tts = null, ctx = null, history = JSON.parse(localStorage.history || '[]');
+let tts = null, ctx = null, speakId = 0, hiddenAt = 0, moonshine = false, history = JSON.parse(localStorage.history || '[]');
 
 if (navigator.audioSession) navigator.audioSession.type = 'playback'; // iOS: still speak when the silent switch is on
 const show = (msg) => { $('status').textContent = msg; };
-const isGB = (id) => /^(en_GB|kokoro_b)/.test(id);
+// ?debug shows an on-screen event log, for diagnosing problems on phones without dev tools.
+const log = new URLSearchParams(location.search).has('debug')
+  ? (msg) => { $('log').textContent = `${new Date().toLocaleTimeString()} ${msg}\n` + $('log').textContent; }
+  : () => {};
+const isGB = (id) => id.startsWith('en_GB');
 const progress = (total) => (bytes) => show(`DOWNLOADING ${(bytes / 1e6).toFixed(1)} / ~${total} MB`);
 const gunzip = async (b) => b[0] === 0x1f && b[1] === 0x8b
   ? new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer())
@@ -91,6 +109,7 @@ function renderHistory() {
 }
 
 function stop() {
+  speakId++; // cancels the stall watchdog of whatever was speaking
   tts?.stop();
   // iOS WebKit silently drops the next utterance after a needless cancel()
   if (window.speechSynthesis?.speaking || window.speechSynthesis?.pending) speechSynthesis.cancel();
@@ -103,18 +122,38 @@ function speak(t) {
   localStorage.history = JSON.stringify(history);
   renderHistory();
   stop();
-  if (tts) {
-    // iOS: (re)create the context inside the tap if the OS closed or interrupted it,
-    // and start a silent sound now so the audio session unlocks before synthesis finishes.
-    if (!ctx || ctx.state === 'closed' || ctx.state === 'interrupted') { ctx?.close().catch(() => {}); ctx = new AudioContext(); }
-    const unlock = ctx.createBufferSource();
-    unlock.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
-    unlock.connect(ctx.destination);
-    unlock.start();
-    ctx.resume()
-      .then(() => tts.audioContext(ctx).say(t))
-      .catch((e) => { show('NEURAL VOICE ERROR: ' + e.message); systemSay(t); });
-  } else systemSay(t);
+  if (tts) speakNeural(t);
+  else systemSay(t);
+}
+
+function speakNeural(t) {
+  // iOS leaves the context suspended or interrupted after a screen lock, and resume() can then
+  // never settle, so speech silently never plays. Make a fresh context inside the tap instead.
+  if (ctx?.state !== 'running') { ctx?.close().catch(() => {}); ctx = new AudioContext(); }
+  ctx.resume().catch(() => {});
+  const unlock = ctx.createBufferSource(); // a silent sound inside the tap unlocks iOS audio
+  unlock.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
+  unlock.connect(ctx.destination);
+  unlock.start();
+  const id = ++speakId, started = Date.now();
+  let done = false;
+  const fallback = (why) => {
+    if (done || id !== speakId) return;
+    done = true;
+    log(why);
+    show(why.toUpperCase() + '. USED THE BUILT-IN VOICE.');
+    systemSay(t);
+  };
+  log(`speak (neural, audio ${ctx.state})`);
+  tts.audioContext(ctx).say(t).then(
+    () => { done = true; log(`spoken in ${Date.now() - started} ms`); },
+    (e) => fallback('neural voice error: ' + e.message));
+  // If nothing is playing after a while the engine is stuck (e.g. its worker died): fall back and rebuild it.
+  setTimeout(() => {
+    if (done || id !== speakId || tts?.isTalking || hiddenAt > started) return; // timers also fire late after the page was asleep
+    fallback('neural voice stalled');
+    loadVoice(localStorage.voice);
+  }, localStorage.voice.startsWith('kitten:nano') ? 15000 : 5000);
 }
 
 function systemSay(t) {
@@ -122,24 +161,62 @@ function systemSay(t) {
   const u = new SpeechSynthesisUtterance(t);
   u.lang = isGB(voice.value) ? 'en-GB' : 'en-US';
   systemSay.last = u; // keep a reference: some browsers stop speaking if the utterance is garbage-collected
+  speechSynthesis.resume(); // iOS can leave synthesis paused after the page was in the background
   speechSynthesis.speak(u);
+  log('speak (built-in voice)');
+}
+
+// Kitten TTS (onnxruntime-web, one thread) behind the same say/stop/close calls as Moonshine's TextToSpeech.
+async function loadKitten(id) {
+  const [, model, name] = id.split(':'), seen = {};
+  const { KittenTTS } = await import(KITTEN);
+  const k = await KittenTTS.load({ model, weights: 'int4', ortUrl: ORT, voicePack: `voices/kitten-${model}-${name.toLowerCase()}.npz`, onProgress: (p) => {
+    seen[p.url] = p.loaded;
+    progress(model === 'pico' ? 8 : 13)(Object.values(seen).reduce((a, b) => a + b, 0));
+  } });
+  const playing = new Set();
+  let ctx, abort;
+  return {
+    get isTalking() { return playing.size > 0; },
+    audioContext(c) { ctx = c; return this; },
+    stop() { abort?.abort(); playing.forEach((s) => s.stop()); playing.clear(); },
+    async say(t) {
+      abort = new AbortController();
+      let at = 0;
+      for await (const c of k.stream(t, { voice: name, signal: abort.signal })) {
+        const buf = ctx.createBuffer(1, c.audio.length, c.sampleRate);
+        buf.copyToChannel(c.audio, 0);
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(ctx.destination);
+        at = Math.max(at + (c.index ? 0.15 : 0), ctx.currentTime);
+        src.start(at);
+        at += buf.duration;
+        playing.add(src);
+        src.onended = () => playing.delete(src);
+      }
+    },
+    close() { this.stop(); k.dispose(); },
+  };
 }
 
 async function loadVoice(id) {
   localStorage.voice = id;
+  // Moonshine's engine keeps ~400 MB after close(); reload to free it before loading Kitten.
+  if (moonshine && id.startsWith('kitten:')) return location.reload();
   tts?.close();
   tts = null;
   $('mode').textContent = 'SYSTEM VOICE';
   try {
-    if (!crossOriginIsolated) throw new Error('page is not cross-origin isolated (COOP/COEP headers missing)');
     navigator.storage?.persist?.(); // ask the browser not to evict the cached voice
     show('LOADING ENGINE...');
-    const { TextToSpeech, AssetDownloader } = await import(LIB);
-    const t = new TextToSpeech().language(isGB(id) ? 'en_gb' : 'en_us');
-    if (id.startsWith('kokoro_')) {
-      // Kokoro ships in a form the library loads itself (and caches) from Moonshine's CDN.
-      t.voice(id).onProgress((f, file, b) => progress(57)(b.loaded));
-    } else {
+    let t;
+    if (id.startsWith('kitten:')) t = await loadKitten(id);
+    else {
+      if (!crossOriginIsolated) throw new Error('page is not cross-origin isolated (COOP/COEP headers missing)');
+      moonshine = true;
+      const { TextToSpeech, AssetDownloader } = await import(LIB);
+      t = new TextToSpeech().language(isGB(id) ? 'en_gb' : 'en_us');
       const files = await new AssetDownloader({ onProgress: progress(37) }).downloadNamedFiles({
         'en_us/dict_filtered_heteronyms.tsv': G2P + 'dict_filtered_heteronyms.tsv',
         'en_us/g2p-config.json': G2P + 'g2p-config.json',
@@ -150,14 +227,16 @@ async function loadVoice(id) {
       });
       files.set('piper/onnx', await gunzip(files.get('piper/onnx')));
       t.voice('piper_' + id).assets(files);
+      show('STARTING VOICE...');
+      await t.load();
     }
-    show('STARTING VOICE...');
-    await t.load();
     if (localStorage.voice !== id) return t.close(); // another voice was picked meanwhile
     tts = t;
+    log('voice ready: ' + id);
     $('mode').textContent = voice.querySelector(`[value="${id}"]`).textContent.split(' / ')[1] + ' READY';
     show('');
   } catch (e) {
+    log('voice load failed: ' + e.message);
     if (localStorage.voice === id) show('NEURAL VOICE FAILED: ' + e.message + '\nUSING THE PHONE\'S BUILT-IN VOICE.');
   }
 }
@@ -170,6 +249,13 @@ $('load').onclick = () => loadVoice(voice.value);
 text.onkeydown = (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('speak').click(); }
 };
+
+sessionStorage.loads = +(sessionStorage.loads || 0) + 1; // >1 after returning means the OS reloaded the tab
+log(`page load #${sessionStorage.loads} (${performance.getEntriesByType('navigation')[0]?.type})`);
+document.addEventListener('visibilitychange', () => (document.hidden && (hiddenAt = Date.now()), log(`${document.visibilityState}, audio ${ctx?.state ?? 'none'}, voice ${tts ? 'neural' : 'built-in'}`)));
+addEventListener('pageshow', (e) => e.persisted && log('restored from back/forward cache'));
+addEventListener('error', (e) => log('error: ' + e.message));
+addEventListener('unhandledrejection', (e) => log('unhandled: ' + (e.reason?.message ?? e.reason)));
 
 renderHistory();
 voice.value = localStorage.voice || '';
