@@ -31,8 +31,8 @@
 </head>
 <body>
 <main>
-  <header><span>VOX // TYPE TO SPEAK</span><span id="mode">SYSTEM VOICE</span></header>
-  <textarea id="text" rows="4" aria-label="Text to speak" placeholder="TYPE HERE. ENTER = SPEAK."
+  <header><span>VOX</span><span id="mode">SYSTEM VOICE</span></header>
+  <textarea id="text" rows="4" aria-label="Text to speak" placeholder="TYPE HERE"
     autocorrect="on" autocapitalize="sentences" spellcheck="true" enterkeyhint="send" autofocus></textarea>
   <div class="row">
     <button id="speak">Speak</button>
@@ -58,7 +58,6 @@
   </select>
   <button id="load">Load voice</button>
   <p id="status" class="small" role="status"></p>
-  <p class="small">Engine: Moonshine Voice (MIT). Piper voices: Joe (CC0), HFC (CC BY-NC-SA 4.0), Jenny (Dioco), Northern English Male (CC BY-SA 4.0), Alba (CC BY 4.0). Nothing you type leaves this device.</p>
 </main>
 <script type="module">
 const LIB = './vendor/moonshine-0.1.6/index.js';
@@ -135,7 +134,7 @@ async function loadVoice(id) {
     if (localStorage.voice !== id) return t.close(); // another voice was picked meanwhile
     tts = t;
     $('mode').textContent = voice.querySelector(`[value="${id}"]`).textContent.split(' / ')[1] + ' READY';
-    show('NEURAL VOICE READY. RUNS ON THIS DEVICE.');
+    show('');
   } catch (e) {
     if (localStorage.voice === id) show('NEURAL VOICE FAILED: ' + e.message + '\nUSING THE PHONE\'S BUILT-IN VOICE.');
   }
