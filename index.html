@@ -23,10 +23,11 @@
   #speak { flex: 1; background: #fff; color: #000; font-size: 24px; font-weight: bold; }
   #speak:active { background: #000; color: #fff; }
   #words[aria-pressed="true"] { background: #fff; color: #000; }
-  #history { list-style: none; margin: 0; padding: 0; }
-  #history button { width: 100%; min-height: 48px; text-align: left; text-transform: none; letter-spacing: 0; border-width: 0 0 1px; }
+  #history { list-style: none; margin: 0; padding: 0; max-height: 35vh; max-height: 35dvh; overflow-y: auto; overscroll-behavior: contain; scrollbar-color: #fff #000; scrollbar-width: thin; }
+  #history button { width: 100%; min-height: 48px; padding: 10px 14px 10px calc(14px + 2ch); text-indent: -2ch; text-align: left; text-transform: none; letter-spacing: 0; border-width: 0 0 1px; }
   #history button::before { content: "> "; }
   #status, #log { margin: 0; white-space: pre-wrap; }
+  #history:empty, #status:empty, #log:empty { display: none; }
   progress { -webkit-appearance: none; appearance: none; width: 100%; height: 20px; border: 2px solid #fff; background: #000; }
   progress::-webkit-progress-bar { background: #000; }
   progress::-webkit-progress-value { background: #fff; }
@@ -46,7 +47,7 @@
     <button id="words" aria-pressed="false">Words</button>
   </div>
 
-  <h2>History</h2>
+  <h2 id="history-heading">History</h2>
   <ul id="history"></ul>
   <button id="forget" class="small">Clear history</button>
 
@@ -96,7 +97,7 @@ const SOPRANO = './soprano/soprano.js';
 // tries WebGPU with the smaller q4 set. The repo holds both sets; the worker picks one per backend
 const qs = new URLSearchParams(location.search), POCKET_DEVICE = qs.get('pocketDevice') === 'webgpu' ? 'webgpu' : 'wasm';
 const POCKET_THREADS = qs.has('pocketThreads') ? Number(qs.get('pocketThreads')) || undefined : undefined;
-const POCKET_MODEL = qs.get('pocketBase') || 'https://huggingface.co/0utsideness/pocket-tts-onnx-q4/resolve/33f11c7a4494bd5602d8cc2f67c42674f47a36ca/';
+const POCKET_MODEL = qs.get('pocketBase') || 'https://huggingface.co/0utsideness/pocket-tts-onnx-q4/resolve/56b2089f1b1c7f9d43a9774e0cd3d45ed3d88bb6/';
 const SOPRANO_DEVICE = qs.get('sopranoDevice') === 'webgpu' ? 'webgpu' : 'wasm';
 const SOPRANO_THREADS = qs.has('sopranoThreads') ? Number(qs.get('sopranoThreads')) || undefined : undefined;
 const SOPRANO_MODEL = qs.get('sopranoBase') || 'https://huggingface.co/KevinAHM/soprano-1.1-onnx/resolve/ad2dfcc6948048555906085b7efd159c169dbded/';
@@ -134,6 +135,9 @@ function renderHistory() {
     li.append(b);
     return li;
   }));
+  const empty = !history.length;
+  $('history-heading').hidden = empty;
+  $('forget').hidden = empty;
 }
 
 function stop() {
