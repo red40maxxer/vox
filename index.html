@@ -75,7 +75,7 @@ let tts = null, ctx = null, history = JSON.parse(localStorage.history || '[]');
 if (navigator.audioSession) navigator.audioSession.type = 'playback'; // iOS: still speak when the silent switch is on
 const show = (msg) => { $('status').textContent = msg; };
 const isGB = (id) => /^(en_GB|kokoro_b)/.test(id);
-const progress = (total) => (bytes) => show(`DOWNLOADING ${(bytes / 1e6).toFixed(1)} / ~${total} MB (ONCE, THEN CACHED ON THIS DEVICE)`);
+const progress = (total) => (bytes) => show(`DOWNLOADING ${(bytes / 1e6).toFixed(1)} / ~${total} MB`);
 const gunzip = async (b) => b[0] === 0x1f && b[1] === 0x8b
   ? new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer())
   : b; // already decoded if the host sent Content-Encoding
@@ -176,7 +176,7 @@ voice.value = localStorage.voice || '';
 if (voice.value) loadVoice(voice.value);
 else {
   voice.selectedIndex = 0;
-  show('PICK A VOICE, THEN LOAD VOICE. FIRST TIME ~43 MB (ENGINE + VOICE), THEN CACHED ON THIS DEVICE.\nUNTIL THEN THE PHONE\'S BUILT-IN VOICE IS USED.');
+  show('PICK A VOICE, THEN LOAD VOICE. FIRST TIME ~43 MB.\nUNTIL THEN THE PHONE\'S BUILT-IN VOICE IS USED.');
 }
 </script>
 </body>
