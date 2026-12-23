@@ -87,12 +87,18 @@ const text = $('text'), voice = $('voice');
 let tts = null, ctx = null, speakId = 0, hiddenAt = 0, moonshine = false, history = JSON.parse(localStorage.history || '[]');
 
 if (navigator.audioSession) navigator.audioSession.type = 'playback'; // iOS: speak in silent mode
-const show = (msg) => { $('status').textContent = msg; };
+const show = (msg) => { bar.pct = null; $('status').textContent = msg; };
+function bar(f) {
+  const pct = Math.max(0, Math.min(99, Math.floor(f * 100))), n = Math.round(pct * 0.24);
+  if (bar.pct === pct) return;
+  bar.pct = pct;
+  $('status').innerHTML = `<span aria-hidden="true">[${'█'.repeat(n)}${'░'.repeat(24 - n)}]</span> ${pct}%`;
+}
 const log = new URLSearchParams(location.search).has('debug')
   ? (msg) => { $('log').textContent = `${new Date().toLocaleTimeString()} ${msg}\n` + $('log').textContent; }
   : () => {};
 const isGB = (id) => id.startsWith('en_GB');
-const progress = (total) => (bytes) => show(`DOWNLOADING ${(bytes / 1e6).toFixed(1)} / ~${total} MB`);
+const progress = (total) => (bytes) => bar(bytes / (total * 1e6));
 const gunzip = async (b) => b[0] === 0x1f && b[1] === 0x8b
   ? new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer())
   : b;
@@ -204,7 +210,7 @@ async function loadVoice(id) {
   $('mode').textContent = 'SYSTEM VOICE';
   try {
     navigator.storage?.persist?.();
-    show('LOADING...');
+    bar(0);
     let t;
     if (id.startsWith('kitten:')) t = await loadKitten(id);
     else {
